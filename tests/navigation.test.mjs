@@ -32,7 +32,7 @@ function fixture({ storage = new Map(), storageFull = false } = {}) {
     get innerHTML() { return this.html; }
     addEventListener(type, callback) { this.listeners[type] = callback; }
     querySelectorAll() { return []; }
-    querySelector(selector) { return elements.get(selector.slice(1)); }
+    querySelector(selector) { return elements.get(selector.slice(1)) ?? null; }
     remove() { elements.delete(this.id); }
     reset() { this.wasReset = true; }
   }

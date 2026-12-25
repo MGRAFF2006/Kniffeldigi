@@ -615,7 +615,7 @@ function renderGame(state) {
       ? `${state.modeName}-Block · digitaler Papierblock`
       : `${state.modeName}-Block · Mitspieler können jederzeit dazukommen`;
     if (state.hostPaper && isPlayer && state.isHost) {
-      info = `<p class="tray-info">Papierblock: Trage die Ergebnisse für alle Spalten ein${state.players.length < 8 ? ' und füge fehlende Mitspieler rechts hinzu' : ''}.</p>`;
+      info = `<p class="tray-info">Papierblock: Trage die Ergebnisse für alle Spalten ein${state.players.length < 8 ? ' und füge fehlende Mitspieler unter „Host“ hinzu' : ''}.</p>`;
     }
     trayHTML = `
       <section class="sheet">
@@ -747,6 +747,14 @@ function renderGame(state) {
     })
     .join('');
 
+  // Ein Update ersetzt die ganze Ansicht: Tabellenposition und angefangenen Namen übernehmen.
+  const tableScroll = app.querySelector('.score-wrap')?.scrollLeft ?? 0;
+  const oldSeatInput = document.getElementById('seat-name');
+  const seatDraft = oldSeatInput?.value ?? '';
+  const seatSelection = oldSeatInput && document.activeElement === oldSeatInput
+    ? [oldSeatInput.selectionStart, oldSeatInput.selectionEnd, oldSeatInput.selectionDirection]
+    : null;
+
   app.innerHTML = `
     <div class="game-top">
       <h1>${state.modeName} ${spectator ? '· Zuschauermodus' : ''}${state.hostPaper && !spectator ? ' · Papierblock' : ''}</h1>
@@ -774,6 +782,16 @@ function renderGame(state) {
       </aside>
     </div>
   `;
+
+  if (tableScroll) app.querySelector('.score-wrap').scrollLeft = tableScroll;
+  const seatInput = document.getElementById('seat-name');
+  if (seatInput) {
+    seatInput.value = seatDraft;
+    if (seatSelection) {
+      seatInput.focus({ preventScroll: true });
+      seatInput.setSelectionRange(...seatSelection);
+    }
+  }
 
   // --- Events ---
   const startBtn = document.getElementById('btn-start');
@@ -852,10 +870,16 @@ function renderGame(state) {
   const addSeatBtn = document.getElementById('btn-add-seat');
   if (addSeatBtn) {
     addSeatBtn.addEventListener('click', () => {
-      const input = document.getElementById('seat-name');
-      const seatName = (input && input.value.trim()) || '';
+      const seatName = seatInput.value.trim();
       if (seatName.length < 2) { toast('Bitte einen Namen mit mind. 2 Zeichen eingeben.', true); return; }
-      doAction({ type: 'addSeat', name: seatName });
+      seatInput.value = '';
+      doAction({ type: 'addSeat', name: seatName }, {
+        onError: (err) => {
+          const input = document.getElementById('seat-name');
+          if (input && !input.value) input.value = seatName;
+          toast(err.message, true);
+        },
+      });
     });
   }
 

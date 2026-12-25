@@ -515,3 +515,37 @@ test('Eingabe-Dialog: verschobene Spalten und fremde Korrekturen treffen nie das
   await host.locator('#entry-modal').waitFor({ state: 'detached' });
   await expectSheet(host, 'Gastgeber', { 'Dora/Chance': 22 });
 });
+
+test('Papierblock: Updates anderer Spieler lassen Tabellenposition und Eingabe stehen', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  await host.goto(`${base}/#/`);
+  await host.click('#create-host-paper');
+  await host.fill('#create-name', 'Gastgeber');
+  await host.click('#btn-create');
+  await host.waitForSelector('#seat-name');
+  const addSeat = async (name) => {
+    await host.fill('#seat-name', name);
+    await host.click('#btn-add-seat');
+  };
+  for (const name of ['Anna', 'Bernd', 'Clara']) {
+    await addSeat(name);
+    await host.locator('.player-list', { hasText: name }).waitFor();
+    assert.equal(await host.inputValue('#seat-name'), '', 'Feld ist nach dem Hinzufügen leer');
+  }
+  await addSeat('Anna');
+  await host.getByText('Dieser Name ist in diesem Spiel schon vergeben.').waitFor();
+  assert.equal(await host.inputValue('#seat-name'), 'Anna', 'abgelehnter Name bleibt zum Korrigieren stehen');
+
+  const guest = await newPlayer('Gast', PHONE);
+  await joinGame(guest, codeFromUrl(host), 'Gast');
+  await expectSheet(host, 'Gastgeber sieht den Beitritt', { 'Gast/Endsumme': 0 });
+  await host.fill('#seat-name', 'Dis');
+  await host.locator('#seat-name').evaluate((el) => el.setSelectionRange(1, 1));
+  const scroll = () => host.locator('.score-wrap').evaluate((el) => el.scrollLeft);
+  await host.locator('.score-wrap').evaluate((el) => { el.scrollLeft = 120; });
+  await enter(guest, 'ones', 3);
+  await expectSheet(host, 'Gastgeber sieht den Eintrag', { 'Gast/Einser': 3 });
+  assert.equal(await scroll(), 120);
+  await host.keyboard.type('or');
+  assert.equal(await host.inputValue('#seat-name'), 'Doris');
+});
