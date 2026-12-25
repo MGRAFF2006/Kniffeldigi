@@ -6,6 +6,8 @@ import {
   allCategories,
   emptyScores,
   jokerApplies,
+  lastRound,
+  missingEntries,
   scoreCategory,
   sheetComplete,
   totals,
@@ -27,6 +29,8 @@ export function newGameState(mode, entry = 'manual', options = {}) {
     entry: manual ? 'manual' : 'digital',
     // Optional: Host führt den Block wie Papier (für alle eintragen + Plätze hinzufügen).
     hostPaper: manual && options.hostPaper === true,
+    // Punkteblock: Name des gespielten Spiels und ob die niedrigste Summe gewinnt.
+    ...(MODES[mode].rounds && { title: options.title || '', lowWins: options.lowWins === true }),
     // Analogspiele laufen sofort – Mitspieler können jederzeit dazukommen.
     status: manual ? 'playing' : 'lobby', // lobby | playing | finished
     players: [], // { token, name, userId, scores, extraYahtzees }
@@ -129,7 +133,8 @@ function applySnapshot(state, snap) {
     // Nur mit denselben Spielern und vollen Bögen bleibt ein beendetes Spiel beendet. Sonst entscheiden
     // danach die Bögen (maybeFinishManual). Die Rangliste wird immer neu berechnet.
     const finished = snap.status === 'finished' && snap.players.length === state.players.length
-      && state.players.every((p) => sheetComplete(state.mode, p.scores));
+      && state.players.every((p) => byToken.has(p.token))
+      && (MODES[state.mode].rounds || state.players.every((p) => sheetComplete(state.mode, p.scores)));
     state.status = finished ? 'finished' : 'playing';
     state.results = finished ? ranking(state) : null;
     state.finishedAt = finished ? snap.finishedAt : null;
@@ -171,7 +176,7 @@ function requireCurrentPlayer(state, token) {
 
 /** Analogspiel beenden, sobald alle Bögen voll sind. */
 function maybeFinishManual(state) {
-  if (state.status !== 'playing' || state.players.length === 0) return;
+  if (MODES[state.mode].rounds || state.status !== 'playing' || state.players.length === 0) return;
   if (state.players.every((p) => sheetComplete(state.mode, p.scores))) finishGame(state);
 }
 
@@ -274,6 +279,23 @@ function applyGameAction(state, token, action) {
       return;
     }
 
+    // --- Punkteblock: Die Zahl der Runden steht nicht fest, deshalb beendet der Host das Spiel ---
+    case 'finish': {
+      requireHost(state, token);
+      if (!MODES[state.mode].rounds) throw new GameError('Dieses Spiel endet, sobald alle Bögen voll sind.');
+      if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
+      if (!lastRound(state.players)) throw new GameError('Es ist noch keine Runde eingetragen.');
+      // `missing` sind die leeren Felder, die der Host bestätigt hat. Inzwischen können andere leer sein.
+      const confirmed = Array.isArray(action.missing) ? action.missing : [];
+      const missing = missingEntries(state.players)
+        .filter(({ name, round }) => !confirmed.some((entry) => entry?.name === name && entry.round === round));
+      if (missing.length) {
+        throw new GameError(`Es fehlen noch Einträge bei: ${[...new Set(missing.map(({ name }) => name))].join(', ')}.`);
+      }
+      finishGame(state);
+      return;
+    }
+
     case 'addSeat': {
       requireHost(state, token);
       if (!state.hostPaper) throw new GameError('Mitspieler hinzufügen geht nur im Papierblock-Modus.');
@@ -308,21 +330,25 @@ function applyGameAction(state, token, action) {
       if (state.entry !== 'manual') throw new GameError('In diesem Spiel wird digital gewürfelt.');
       const index = resolveManualTarget(state, actor, action);
       const overwrite = action.overwrite === true;
-      if (overwrite) reopenManual(state);
-      if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
       const cat = String(action.category);
       if (!allCategories(state.mode).includes(cat)) throw new GameError('Unbekanntes Feld.');
       const player = state.players[index];
       const previous = player.scores[cat];
+      // Ein beendeter Punkteblock bleibt beendet: Vorhandene Einträge lassen sich korrigieren, neue nicht ergänzen.
+      const { rounds } = MODES[state.mode];
+      const rankingOnly = !!rounds && overwrite && state.status === 'finished' && previous !== null;
+      if (overwrite && !rounds) reopenManual(state);
+      if (state.status !== 'playing' && !rankingOnly) throw new GameError('Das Spiel läuft gerade nicht.');
       if (previous !== null && !overwrite) throw new GameError('Dieses Feld ist schon ausgefüllt.');
       requireUnchanged(previous, action);
-      const value = Number(action.value);
+      const { value } = action;
       if (!validManualScore(state.mode, cat, value)) {
         throw new GameError(`${value} ist bei „${CAT_NAMES[state.mode][cat]}“ nicht möglich.`);
       }
       player.scores[cat] = value;
       // Bonus-Kniffel zählen nur zu einem eingetragenen Kniffel (50).
       if (cat === 'kniffel' && value !== 50) player.extraYahtzees = 0;
+      if (rankingOnly) state.results = ranking(state);
       const byHost = index !== actor;
       pushLog(
         state,
@@ -330,7 +356,7 @@ function applyGameAction(state, token, action) {
           ? byHost
             ? `${state.players[actor].name} korrigiert für ${player.name} „${CAT_NAMES[state.mode][cat]}“ von ${previous} auf ${value} Punkte.`
             : `${player.name} korrigiert „${CAT_NAMES[state.mode][cat]}“ von ${previous} auf ${value} Punkte.`
-          : value === 0
+          : value === 0 && !rounds
             ? byHost
               ? `${state.players[actor].name} streicht für ${player.name} „${CAT_NAMES[state.mode][cat]}“.`
               : `${player.name} streicht „${CAT_NAMES[state.mode][cat]}“.`
@@ -470,7 +496,7 @@ function advanceTurn(state, lastIndex) {
 function ranking(state) {
   const scored = state.players
     .map((p, i) => ({ index: i, name: p.name, userId: p.userId, total: totals(state.mode, p.scores, p.extraYahtzees).grandTotal }))
-    .sort((a, b) => b.total - a.total);
+    .sort((a, b) => (state.lowWins ? a.total - b.total : b.total - a.total));
   let place = 0;
   let lastTotal = null;
   return scored.map((entry, i) => {
@@ -496,7 +522,8 @@ export function publicState(state, requesterToken) {
   const you = requesterToken ? state.players.findIndex((p) => p.token === requesterToken) : -1;
   return {
     mode: state.mode,
-    modeName: MODES[state.mode].name,
+    modeName: state.title || MODES[state.mode].name,
+    lowWins: !!state.lowWins,
     entry: state.entry || 'digital',
     hostPaper: !!state.hostPaper,
     status: state.status,

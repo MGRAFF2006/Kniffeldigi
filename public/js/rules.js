@@ -1,6 +1,10 @@
-// Wertungs- und Validierungslogik für Kniffel & Yatzy.
+// Wertungs- und Validierungslogik für Kniffel, Yatzy und den Punkteblock.
 // Eine Quelle für Client (UI-Vorschau) und Server (maßgebliche Prüfung).
 // Server-Einstieg: functions/api/_lib/rules.js re-exportiert diese Datei.
+
+// Punkteblock: Jede Runde ist ein Feld. Das Spiel endet, wenn der Host es beendet.
+const ROUNDS = Array.from({ length: 40 }, (_, i) => `r${i + 1}`);
+const ROUND_LIMIT = 9999;
 
 export const MODES = {
   kniffel: {
@@ -18,6 +22,14 @@ export const MODES = {
     upperBonus: { threshold: 63, points: 50 },
     extraYahtzeeBonus: 0,
     yahtzeeCategory: 'yatzy',
+  },
+  punkte: {
+    name: 'Punkteblock',
+    rounds: true,
+    upper: [],
+    lower: ROUNDS,
+    upperBonus: { threshold: Infinity, points: 0 },
+    extraYahtzeeBonus: 0,
   },
 };
 
@@ -55,6 +67,7 @@ export const LABELS = {
     chance: ['Chance', 'Summe aller Würfel'],
     yatzy: ['Yatzy', '5 gleiche · 50 Punkte'],
   },
+  punkte: Object.fromEntries(ROUNDS.map((round, i) => [round, [`Runde ${i + 1}`, 'Punkte dieser Runde']])),
 };
 
 /** Kurze Feldnamen für das Spielprotokoll. */
@@ -179,6 +192,19 @@ export function totals(mode, scores, extraYahtzees = 0) {
   };
 }
 
+/** Punkteblock: Nummer der letzten Runde, in der jemand etwas eingetragen hat. */
+export function lastRound(players) {
+  return ROUNDS.findLastIndex((round) => players.some((p) => typeof p.scores[round] === 'number')) + 1;
+}
+
+/** Punkteblock: leere Felder in schon gespielten Runden. */
+export function missingEntries(players) {
+  const played = ROUNDS.slice(0, lastRound(players));
+  return players.flatMap((p) => played
+    .filter((round) => typeof p.scores[round] !== 'number')
+    .map((round) => ({ name: p.name, round })));
+}
+
 /** Sind alle Felder eines Spielers ausgefüllt? */
 export function sheetComplete(mode, scores) {
   return allCategories(mode).every((cat) => typeof scores[cat] === 'number');
@@ -199,6 +225,7 @@ function rangeChoices(from, to, step) {
 }
 
 export function manualScoreOptions(mode, cat) {
+  if (MODES[mode].rounds) return { range: [-ROUND_LIMIT, ROUND_LIMIT] };
   const upperIndex = MODES[mode].upper.indexOf(cat);
   if (upperIndex >= 0) {
     const face = upperIndex + 1;
@@ -235,7 +262,7 @@ export function manualScoreOptions(mode, cat) {
 }
 
 export function validManualScore(mode, cat, value) {
-  if (!Number.isInteger(value) || value < 0) return false;
+  if (!Number.isInteger(value)) return false;
   if (value === 0) return true;
   const options = manualScoreOptions(mode, cat);
   if (options.choices) return options.choices.includes(value);

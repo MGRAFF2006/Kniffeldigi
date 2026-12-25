@@ -1,3 +1,4 @@
+import { MODES } from './_lib/rules.js';
 import { apiError, getUser, json } from './_lib/util.js';
 
 // GET /api/history – protokollierte Spiele des eingeloggten Benutzers + Statistiken.
@@ -19,5 +20,8 @@ export async function onRequestGet({ request, env }) {
     .bind(user.id)
     .all();
 
-  return json({ games: rows.results, stats: stats.results });
+  // Im Punkteblock stecken verschiedene Spiele, deren Punkte sich nicht vergleichen lassen.
+  const comparable = stats.results.map(({ best, avg, ...counts }) =>
+    (MODES[counts.mode]?.rounds ? counts : { ...counts, best, avg }));
+  return json({ games: rows.results, stats: comparable });
 }
