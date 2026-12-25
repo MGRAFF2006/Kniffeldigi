@@ -584,6 +584,8 @@ button.die:hover:not(:disabled) { translate: 0 -3px; }
   line-height: 20px;
 }
 
+.statuspill.offline { background: var(--red); border-color: var(--red); color: #fff; }
+
 .game-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

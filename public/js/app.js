@@ -1,6 +1,6 @@
 // Würfelblock – SPA mit Hash-Routing.
 
-import { api, getSession, getStoredUser, playerTokenFor, setPlayerToken, setSession } from './api.js';
+import { api, getSession, getStoredUser, playerTokenFor, removePlayerToken, setPlayerToken, setSession } from './api.js';
 import { LABELS, MODES, allCategories, jokerApplies, manualScoreOptions, scoreCategory } from './rules.js';
 
 const app = document.getElementById('app');
@@ -76,6 +76,7 @@ function dieHTML(face, { held = false, index = null, clickable = false, blank = 
 // ===== Navigation =====
 
 function renderNav() {
+  const session = getSession();
   const user = getStoredUser();
   topnav.innerHTML = user
     ? `<a href="#/" class="paper-home">Startblatt</a>
@@ -89,7 +90,16 @@ function renderNav() {
   if (logout) {
     logout.addEventListener('click', async (e) => {
       e.preventDefault();
+      // Ein anderer Tab hat das Konto gewechselt: erst die neue Sitzung anzeigen, nicht sie abmelden.
+      if (session !== getSession()) { sessionChanged(); return; }
+      const navigation = navigationGeneration;
       try { await api.logout(); } catch {}
+      if (session !== getSession()) return;
+      if (!isCurrentView(navigation)) {
+        // Inzwischen läuft eine andere Ansicht – nicht wegnavigieren oder Eingaben verwerfen.
+        endSession();
+        return;
+      }
       setSession(null);
       renderNav();
       location.hash = '#/';
@@ -101,7 +111,11 @@ function renderNav() {
 
 // ===== Landing =====
 
-function viewLanding() {
+const GAME_CODE = /^[A-Z0-9]{5}$/;
+
+// inviteCode: Code aus einem Einladungslink, der auf diesem Gerät noch keinen Platz hat.
+function viewLanding(inviteCode = null) {
+  const navigation = navigationGeneration;
   document.title = 'Würfelblock – Kniffel & Yatzy online';
   const name = defaultName();
   app.innerHTML = `
@@ -117,11 +131,11 @@ function viewLanding() {
 
     <div class="landing-grid">
       <section class="sheet" aria-labelledby="join-title">
-        <div class="sheet-head"><h2 id="join-title">Spiel beitreten</h2><span class="sub">Code eingeben &amp; loslegen</span></div>
+        <div class="sheet-head"><h2 id="join-title">Spiel beitreten</h2><span class="sub">${inviteCode === null ? 'Code eingeben &amp; loslegen' : 'Einladung · Name eingeben'}</span></div>
         <div class="sheet-body">
           <div class="name-line">
             <label for="join-code">Spielcode:</label>
-            <input id="join-code" class="code-input" maxlength="5" placeholder="ABC12" autocomplete="off" spellcheck="false" />
+            <input id="join-code" class="code-input" maxlength="5" placeholder="ABC23" autocomplete="off" spellcheck="false" value="${esc(inviteCode)}" />
           </div>
           <div class="name-line">
             <label for="join-name">Dein Name:</label>
@@ -131,7 +145,7 @@ function viewLanding() {
             <button class="btn red big" id="btn-join">Mitspielen</button>
             <button class="btn ghost" id="btn-watch">Live ansehen</button>
           </div>
-          <p class="error-text" id="join-error"></p>
+          <p class="error-text" id="join-error" role="alert"></p>
         </div>
       </section>
 
@@ -215,6 +229,15 @@ function viewLanding() {
   const codeInput = document.getElementById('join-code');
   codeInput.addEventListener('input', () => (codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '')));
 
+  const joinError = document.getElementById('join-error');
+  function readCode() {
+    const code = codeInput.value.trim();
+    const valid = GAME_CODE.test(code);
+    joinError.textContent = valid ? '' : 'Bitte gib den 5-stelligen Spielcode ein.';
+    return valid ? code : null;
+  }
+  if (inviteCode !== null) readCode();
+
   let selectedMode = 'kniffel';
   let selectedEntry = 'manual';
   bindRadioGroup('.mode-card', (card) => { selectedMode = card.dataset.mode; });
@@ -232,33 +255,36 @@ function viewLanding() {
   });
 
   document.getElementById('btn-join').addEventListener('click', async () => {
-    const code = codeInput.value.trim();
+    const code = readCode();
+    if (!code) return;
     const playerName = document.getElementById('join-name').value.trim();
-    const errEl = document.getElementById('join-error');
-    errEl.textContent = '';
-    if (code.length < 4) { errEl.textContent = 'Bitte gib den 5-stelligen Spielcode ein.'; return; }
-    if (playerTokenFor(code)) { location.hash = `#/game/${code}`; return; }
-    if (playerName.length < 2) { errEl.textContent = 'Bitte gib deinen Namen ein (mind. 2 Zeichen).'; return; }
+    if (playerTokenFor(code)) { openGame(code); return; }
+    if (playerName.length < 2) { joinError.textContent = 'Bitte gib deinen Namen ein (mind. 2 Zeichen).'; return; }
     try {
       rememberName(playerName);
       const data = await api.joinGame(code, playerName);
-      setPlayerToken(data.code, data.playerToken);
-      location.hash = `#/game/${data.code}`;
+      // Ein verspäteter Beitritt darf nicht den Platz ersetzen, den der Nutzer in diesem Spiel schon nutzt.
+      if (isCurrentView(navigation) || !playerTokenFor(data.code)) setPlayerToken(data.code, data.playerToken);
+      if (!isCurrentView(navigation)) return;
+      openGame(data.code);
+      // Kam nur die Antwort auf einen früheren Versuch nicht an, gilt der Platz mit dem Namen von damals.
+      if (data.name && data.name !== playerName) toast(`Du bist schon als „${data.name}“ dabei.`);
     } catch (err) {
-      errEl.textContent = err.message;
+      if (!isCurrentView(navigation)) return;
+      joinError.textContent = err.message;
     }
   });
 
   document.getElementById('btn-watch').addEventListener('click', async () => {
-    const code = codeInput.value.trim();
-    const errEl = document.getElementById('join-error');
-    errEl.textContent = '';
-    if (code.length < 4) { errEl.textContent = 'Bitte gib den 5-stelligen Spielcode ein.'; return; }
+    const code = readCode();
+    if (!code) return;
     try {
-      await api.gameState(code);
+      await api.gameState(code, undefined, null);
+      if (!isCurrentView(navigation)) return;
       location.hash = `#/watch/${code}`;
     } catch (err) {
-      errEl.textContent = err.message;
+      if (!isCurrentView(navigation)) return;
+      joinError.textContent = err.message;
     }
   });
 
@@ -272,70 +298,166 @@ function viewLanding() {
       const hostPaper = selectedEntry === 'manual' && hostPaperInput.checked;
       const data = await api.createGame(selectedMode, playerName, selectedEntry, hostPaper);
       setPlayerToken(data.code, data.playerToken);
+      if (!isCurrentView(navigation)) return;
       location.hash = `#/game/${data.code}`;
     } catch (err) {
+      if (!isCurrentView(navigation)) return;
       errEl.textContent = err.message;
     }
   });
+}
+
+// Beim Beitritt über einen Einladungslink steht die Spiel-URL schon da: Dann gibt es kein hashchange.
+function openGame(code) {
+  const hash = `#/game/${code}`;
+  if (location.hash === hash) route();
+  else location.hash = hash;
 }
 
 // ===== Spielansicht (Spieler + Zuschauer) =====
 
 let poller = null;
 let currentGame = null;
-let rollAnimating = false;
+let rollAnimation = null;
+let navigationGeneration = 0;
+let routedHash = null;
+
+function currentHash() {
+  return location.hash || '#/';
+}
+
+// Eine Ansicht gehört noch dem Nutzer, solange weder Route noch URL gewechselt haben
+// (ein hashchange kann noch ausstehen).
+function isCurrentView(navigation) {
+  return navigation === navigationGeneration && currentHash() === routedHash;
+}
+
+// Spielzugriff läuft über den Spieler-Token, nicht über die Konto-Sitzung.
+function isCurrentGame(game) {
+  return currentGame === game && currentHash() === routedHash;
+}
+
+// Kontodaten zeigen nur Navigation und Einstellungen; beide folgen jedem Sitzungswechsel.
+function sessionChanged() {
+  renderNav();
+  if (currentHash().startsWith('#/settings')) route();
+}
+
+function endSession() {
+  setSession(null);
+  sessionChanged();
+}
 
 function stopPolling() {
+  navigationGeneration++;
   if (poller) { clearInterval(poller); poller = null; }
+  clearTimeout(rollAnimation);
+  rollAnimation = null;
   currentGame = null;
 }
 
 async function viewGame(code, spectator) {
+  // Der Platz gehört zur Spielansicht: ein Beitritt in einem anderen Tab ersetzt den
+  // gemeinsamen gespeicherten Token, darf aber nicht für diese Ansicht weiterspielen.
+  const game = { code, version: 0, spectator, token: spectator ? null : playerTokenFor(code), requests: 0, answered: 0 };
+  currentGame = game;
   document.title = `Spiel ${code} – Würfelblock`;
   app.innerHTML = '<p class="muted loading"><span class="spin">🎲</span> Spiel wird geladen …</p>';
   try {
-    const data = await api.gameState(code);
-    currentGame = { code: data.code, version: data.version, spectator };
+    const data = await api.gameState(code, undefined, game.token);
+    if (!isCurrentGame(game)) return;
+    if (!spectator && data.state.you === null) {
+      // Der gespeicherte Platz existiert nicht mehr: wieder wie eine Einladung behandeln.
+      if (playerTokenFor(code) === game.token) removePlayerToken(code);
+      route();
+      return;
+    }
+    game.code = data.code;
+    game.version = data.version;
     renderGame(data.state);
     poller = setInterval(pollGame, 1500);
   } catch (err) {
-    app.innerHTML = `
-      <section class="sheet auth-wrap"><div class="sheet-head"><h2>Hoppla</h2></div>
-      <div class="sheet-body"><p>${esc(err.message)}</p>
-      <div class="btn-row"><a class="btn" href="#/">Zur Startseite</a></div></div></section>`;
+    if (!isCurrentGame(game)) return;
+    showGameError(err.message);
   }
+}
+
+function showGameError(message) {
+  stopPolling();
+  closeEntryModal();
+  app.innerHTML = `
+    <section class="sheet auth-wrap"><div class="sheet-head"><h2>Hoppla</h2></div>
+    <div class="sheet-body"><p>${esc(message)}</p>
+    <div class="btn-row"><a class="btn" href="#/">Zur Startseite</a></div></div></section>`;
+}
+
+// Zeigt statt „Live“, dass der Block gerade nicht aktualisiert wird. Antworten können sich überholen;
+// es zählt die zuletzt gesendete Anfrage.
+function setOffline(game, request, offline) {
+  if (request < game.answered) return;
+  game.answered = request;
+  if (!!game.offline === offline) return;
+  game.offline = offline;
+  const pill = document.getElementById('game-status');
+  if (pill) pill.outerHTML = statusPillHTML(game);
+}
+
+function statusPillHTML({ status, offline }) {
+  const [cls, text] = offline
+    ? ['offline', 'Keine Verbindung']
+    : { lobby: ['lobby', 'Lobby'], playing: ['live', '● Live'], finished: ['done', 'Beendet'] }[status];
+  return `<span class="statuspill ${cls}" id="game-status">${text}</span>`;
 }
 
 async function pollGame() {
-  if (!currentGame || rollAnimating) return;
+  const game = currentGame;
+  if (!game || rollAnimation || !isCurrentGame(game)) return;
+  const request = ++game.requests;
   try {
-    const data = await api.gameState(currentGame.code, currentGame.version);
-    if (data && currentGame) {
-      currentGame.version = data.version;
-      renderGame(data.state);
-    }
-  } catch {
-    /* Netzwerk-Aussetzer beim Pollen still ignorieren */
-  }
-}
-
-async function doAction(action, { animateRoll = false } = {}) {
-  if (!currentGame) return;
-  try {
-    const data = await api.gameAction(currentGame.code, action);
-    currentGame.version = data.version;
-    if (animateRoll) {
-      rollAnimating = true;
-      app.querySelectorAll('.dice-tray .die').forEach((d) => d.classList.add('rolling'));
-      setTimeout(() => {
-        rollAnimating = false;
-        if (currentGame) renderGame(data.state);
-      }, 420);
-    } else {
+    const data = await api.gameState(game.code, game.version, game.token);
+    if (!isCurrentGame(game)) return;
+    setOffline(game, request, false);
+    if (data && data.version > game.version) {
+      game.version = data.version;
       renderGame(data.state);
     }
   } catch (err) {
-    toast(err.message, true);
+    if (!isCurrentGame(game)) return;
+    if (err.status === 404) showGameError(err.message);
+    else setOffline(game, request, true);
+  }
+}
+
+/** Liefert true, wenn der Server die Aktion ausgeführt hat. */
+async function doAction(action, { animateRoll = false, onError = (err) => toast(err.message, true) } = {}) {
+  const game = currentGame;
+  if (!game || !isCurrentGame(game)) return false;
+  const request = ++game.requests;
+  try {
+    const data = await api.gameAction(game.code, action, game.token);
+    if (!isCurrentGame(game)) return true;
+    setOffline(game, request, false);
+    if (data.version < game.version) return true;
+    game.version = data.version;
+    clearTimeout(rollAnimation);
+    rollAnimation = null;
+    if (animateRoll) {
+      app.querySelectorAll('.dice-tray .die').forEach((d) => d.classList.add('rolling'));
+      const animation = setTimeout(() => {
+        if (!isCurrentGame(game) || rollAnimation !== animation) return;
+        rollAnimation = null;
+        if (data.version === game.version) renderGame(data.state);
+      }, 420);
+      rollAnimation = animation;
+    } else {
+      renderGame(data.state);
+    }
+    return true;
+  } catch (err) {
+    if (!isCurrentGame(game)) return false;
+    setOffline(game, request, err.status === 0);
+    onError(err);
+    return false;
   }
 }
 
@@ -465,6 +587,7 @@ function filledCount(player) {
 
 function renderGame(state) {
   if (!currentGame) return;
+  const game = currentGame;
   const { code, spectator } = currentGame;
   const me = state.you;
   const isPlayer = !spectator && me !== null;
@@ -476,13 +599,8 @@ function renderGame(state) {
   const manualPick = manual && isPlayer && state.status !== 'lobby';
   const totalCats = allCategories(state.mode).length;
 
-  const statusPill =
-    state.status === 'lobby'
-      ? '<span class="statuspill lobby">Lobby</span>'
-      : state.status === 'playing'
-        ? '<span class="statuspill live">● Live</span>'
-        : '<span class="statuspill done">Beendet</span>';
-
+  game.status = state.status;
+  game.state = state;
   // --- Würfelbereich / Analog-Panel ---
   let trayHTML = '';
   if (manual && state.status === 'playing') {
@@ -497,7 +615,7 @@ function renderGame(state) {
       ? `${state.modeName}-Block · digitaler Papierblock`
       : `${state.modeName}-Block · Mitspieler können jederzeit dazukommen`;
     if (state.hostPaper && isPlayer && state.isHost) {
-      info = `<p class="tray-info">Papierblock: Trage die Ergebnisse für alle Spalten ein${state.players.length < 8 ? ' und füge fehlende Mitspieler rechts hinzu' : ''}.</p>`;
+      info = `<p class="tray-info">Papierblock: Trage die Ergebnisse für alle Spalten ein${state.players.length < 8 ? ' und füge fehlende Mitspieler unter „Host“ hinzu' : ''}.</p>`;
     }
     trayHTML = `
       <section class="sheet">
@@ -629,11 +747,19 @@ function renderGame(state) {
     })
     .join('');
 
+  // Ein Update ersetzt die ganze Ansicht: Tabellenposition und angefangenen Namen übernehmen.
+  const tableScroll = app.querySelector('.score-wrap')?.scrollLeft ?? 0;
+  const oldSeatInput = document.getElementById('seat-name');
+  const seatDraft = oldSeatInput?.value ?? '';
+  const seatSelection = oldSeatInput && document.activeElement === oldSeatInput
+    ? [oldSeatInput.selectionStart, oldSeatInput.selectionEnd, oldSeatInput.selectionDirection]
+    : null;
+
   app.innerHTML = `
     <div class="game-top">
       <h1>${state.modeName} ${spectator ? '· Zuschauermodus' : ''}${state.hostPaper && !spectator ? ' · Papierblock' : ''}</h1>
       <div class="game-top-meta">
-        ${statusPill}
+        ${statusPillHTML(game)}
         <span class="codebadge" title="Spielcode">Code <span class="code">${esc(code)}</span></span>
       </div>
     </div>
@@ -657,6 +783,16 @@ function renderGame(state) {
     </div>
   `;
 
+  if (tableScroll) app.querySelector('.score-wrap').scrollLeft = tableScroll;
+  const seatInput = document.getElementById('seat-name');
+  if (seatInput) {
+    seatInput.value = seatDraft;
+    if (seatSelection) {
+      seatInput.focus({ preventScroll: true });
+      seatInput.setSelectionRange(...seatSelection);
+    }
+  }
+
   // --- Events ---
   const startBtn = document.getElementById('btn-start');
   if (startBtn) startBtn.addEventListener('click', () => doAction({ type: 'start' }));
@@ -669,8 +805,10 @@ function renderGame(state) {
     if (el) el.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(text);
+        if (!isCurrentGame(game)) return;
         toast(msg);
       } catch {
+        if (!isCurrentGame(game)) return;
         toast(text);
       }
     });
@@ -698,16 +836,16 @@ function renderGame(state) {
   app.querySelectorAll('[data-extra-bonus]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const forPlayer = Number(btn.dataset.extraBonus);
-      if (confirm('Weiteren Kniffel gewürfelt? +50 Bonuspunkte werden verbucht.')) {
-        doAction({ type: 'extraBonus', ...(forPlayer !== state.you ? { forPlayer } : {}) });
-      }
+      const count = state.players[forPlayer].extraYahtzees;
+      if (confirm(`Weiteren Kniffel gewürfelt? +50 Bonuspunkte werden verbucht. Bisher verbucht: ${count} × +50.`)) changeBonus(state, forPlayer);
     });
   });
   app.querySelectorAll('[data-extra-bonus-minus]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const forPlayer = Number(btn.dataset.extraBonusMinus);
-      if (confirm('Einen Kniffel-Bonus (+50) zurücknehmen?')) {
-        doAction({ type: 'extraBonus', remove: true, ...(forPlayer !== state.you ? { forPlayer } : {}) });
+      const count = state.players[forPlayer].extraYahtzees;
+      if (confirm(`Einen Kniffel-Bonus (+50) zurücknehmen? Bisher verbucht: ${count} × +50.`)) {
+        changeBonus(state, forPlayer, { remove: true });
       }
     });
   });
@@ -732,17 +870,58 @@ function renderGame(state) {
   const addSeatBtn = document.getElementById('btn-add-seat');
   if (addSeatBtn) {
     addSeatBtn.addEventListener('click', () => {
-      const input = document.getElementById('seat-name');
-      const seatName = (input && input.value.trim()) || '';
+      const seatName = seatInput.value.trim();
       if (seatName.length < 2) { toast('Bitte einen Namen mit mind. 2 Zeichen eingeben.', true); return; }
-      doAction({ type: 'addSeat', name: seatName });
+      seatInput.value = '';
+      doAction({ type: 'addSeat', name: seatName }, {
+        onError: (err) => {
+          const input = document.getElementById('seat-name');
+          if (input && !input.value) input.value = seatName;
+          toast(err.message, true);
+        },
+      });
     });
   }
+
+  if (openEntry) openEntry.gameRendered(state);
+  reportSavedBonus(game);
 }
 
 // ===== Analogmodus: Eingabe-Dialog =====
 
+let openEntry = null;
+
+/** Papierblock: Ziel einer Aktion. Der Name schützt davor, dass die Spalte inzwischen jemand anderem gehört. */
+function targetOptions(state, playerIndex) {
+  return playerIndex === state.you ? {} : { forPlayer: playerIndex, forName: state.players[playerIndex].name };
+}
+
+function changeBonus(state, playerIndex, options = {}) {
+  const game = currentGame;
+  const { name, extraYahtzees: previous } = state.players[playerIndex];
+  const wanted = previous + (options.remove ? -1 : 1);
+  game.lostBonus = null;
+  doAction({ type: 'extraBonus', previous, ...options, ...targetOptions(state, playerIndex) }, {
+    onError: (err) => {
+      toast(err.message, true);
+      if (err.status !== 0) return;
+      game.lostBonus = { name, wanted };
+      reportSavedBonus(game);
+    },
+  });
+}
+
+// Ging nur die Antwort verloren, steht der Bonus bald auf dem Block. Dann ersetzt diese Meldung den
+// Verbindungsfehler, damit niemand ihn ein zweites Mal verbucht oder zurücknimmt.
+function reportSavedBonus(game) {
+  const { name, wanted } = game.lostBonus ?? {};
+  if (!name || game.state.players.find((p) => p.name === name)?.extraYahtzees !== wanted) return;
+  game.lostBonus = null;
+  toast('Die Änderung am Kniffel-Bonus ist gespeichert.');
+}
+
 function closeEntryModal() {
+  openEntry = null;
   const el = document.getElementById('entry-modal');
   if (el) el.remove();
 }
@@ -756,7 +935,6 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
   const targetIndex = forPlayer == null ? state.you : forPlayer;
   const targetName = state.players[targetIndex]?.name || '';
   const forOther = targetIndex !== state.you;
-  const targetOpts = forOther ? { forPlayer: targetIndex } : {};
 
   const body = values
     ? `<div class="chip-grid">
@@ -786,6 +964,7 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
               : 'Was hast du gewürfelt? Punkte auswählen:'
         }</p>
         ${body}
+        <p class="error-text" id="entry-error" role="alert"></p>
         <div class="btn-row">
           ${editing ? '<button type="button" class="btn ghost small" id="entry-clear">↺ Eintrag rückgängig (Feld leeren)</button>' : ''}
           <button type="button" class="btn ghost small" id="entry-cancel">Abbrechen</button>
@@ -794,15 +973,61 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
     </div>`;
   document.body.appendChild(overlay);
 
-  const submit = (value) => {
-    closeEntryModal();
-    doAction({ type: 'enter', category: cat, value, overwrite: editing, ...targetOpts });
+  // Der Dialog schließt, sobald der Server gespeichert hat. Kam nur die Antwort nicht an, zeigt der
+  // nächste Abruf den Wert; bis dahin bleibt die Eingabe zum erneuten Senden offen. Hat sich das Feld
+  // anders geändert, schließt er ebenfalls: ein erneutes Senden würde den neueren Wert überschreiben.
+  let sent = null;
+  let latest = state;
+  const entry = {
+    gameRendered(newState) {
+      latest = newState;
+      const player = forOther ? newState.players.find((p) => p.name === targetName) : newState.players[newState.you];
+      if (!player) {
+        closeEntryModal();
+        toast(`${targetName} ist nicht mehr im Spiel.`, true);
+        return;
+      }
+      const value = player.scores[cat];
+      if (sent && value === sent.value) closeEntryModal();
+      else if (value !== current && !sent?.pending) {
+        closeEntryModal();
+        toast(`${catName} wurde inzwischen geändert: ${value === null ? 'Feld ist leer' : `${value} Punkte`}.`, true);
+      }
+    },
   };
+  openEntry = entry;
+
+  const send = async (type, value) => {
+    if (sent?.pending) return;
+    const request = { value, pending: true };
+    sent = request;
+    const errEl = overlay.querySelector('#entry-error');
+    const buttons = overlay.querySelectorAll('.chip, #entry-submit, #entry-clear');
+    errEl.textContent = '';
+    buttons.forEach((button) => { button.disabled = true; });
+    // Spalten können sich verschoben haben, seit der Dialog offen ist.
+    const index = forOther ? latest.players.findIndex((p) => p.name === targetName) : latest.you;
+    const action = { type, category: cat, previous: current, ...targetOptions(latest, index) };
+    if (type === 'enter') Object.assign(action, { value, overwrite: editing });
+    const saved = await doAction(action, {
+      onError: (err) => {
+        errEl.textContent = err.status === 0
+          ? 'Keine Verbindung zum Server. Noch nicht gespeichert – bitte erneut versuchen.'
+          : err.message;
+      },
+    });
+    request.pending = false;
+    if (openEntry !== entry) return;
+    if (saved) {
+      closeEntryModal();
+      return;
+    }
+    buttons.forEach((button) => { button.disabled = false; });
+    entry.gameRendered(latest);
+  };
+  const submit = (value) => send('enter', value);
   const clearBtn = overlay.querySelector('#entry-clear');
-  if (clearBtn) clearBtn.addEventListener('click', () => {
-    closeEntryModal();
-    doAction({ type: 'clear', category: cat, ...targetOpts });
-  });
+  if (clearBtn) clearBtn.addEventListener('click', () => send('clear', null));
   overlay.addEventListener('click', (e) => { if (e.target === overlay) closeEntryModal(); });
   overlay.querySelector('#entry-cancel').addEventListener('click', closeEntryModal);
   overlay.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('click', () => submit(Number(chip.dataset.value))));
@@ -824,7 +1049,37 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
 
 // ===== Auth =====
 
+// Nur die zuletzt abgeschickte Eingabe eines Formulars meldet Erfolg oder Fehler.
+function latestSubmission() {
+  let latest = 0;
+  return () => {
+    const submission = ++latest;
+    return () => submission === latest;
+  };
+}
+
+// Anmeldungen/Registrierungen dieses Tabs gelten in Absende-Reihenfolge: eine Antwort gilt nur, wenn
+// keine später hier abgeschickte Anmeldung schon übernommen wurde. Ein Abmelden zählt nicht – es darf
+// eine danach abgeschickte Anmeldung nicht verwerfen. Zwischen Tabs gewinnt die zuletzt eingetroffene
+// Anmeldung; die Kontoanzeige folgt ihr über das storage-Ereignis.
+let signInsSubmitted = 0;
+let signInApplied = 0;
+
+// Weiterleitung und Hinweis nur, wenn das Formular dem Nutzer noch gehört (owned).
+function signedIn(attempt, data, owned) {
+  if (attempt <= signInApplied) return false;
+  setSession(data.token, data.user);
+  signInApplied = attempt;
+  if (!owned) {
+    sessionChanged();
+    return false;
+  }
+  renderNav();
+  return true;
+}
+
 function viewLogin() {
+  const navigation = navigationGeneration;
   document.title = 'Anmelden – Würfelblock';
   app.innerHTML = `
     <section class="sheet auth-wrap">
@@ -839,23 +1094,30 @@ function viewLogin() {
         <p class="auth-alt">Noch kein Konto? <a href="#/register">Jetzt registrieren</a> – dann werden deine Spiele protokolliert.</p>
       </div>
     </section>`;
+  const submit = latestSubmission();
   document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const errEl = document.getElementById('lg-error');
     errEl.textContent = '';
+    const isLatest = submit();
+    const attempt = ++signInsSubmitted;
     try {
       const data = await api.login(document.getElementById('lg-user').value.trim(), document.getElementById('lg-pass').value);
-      setSession(data.token, data.user);
-      renderNav();
+      if (!signedIn(attempt, data, isCurrentView(navigation) && isLatest())) return;
       toast(`Hallo, ${data.user.displayName}!`);
       location.hash = '#/';
     } catch (err) {
-      errEl.textContent = err.message;
+      if (!isCurrentView(navigation) || !isLatest()) return;
+      errEl.textContent = err.message || 'Anmeldung fehlgeschlagen.';
     }
   });
 }
 
+// Pro Tab läuft höchstens eine Registrierung; ihr Knopf bleibt so lange gesperrt.
+let registrationPending = false;
+
 function viewRegister() {
+  const navigation = navigationGeneration;
   document.title = 'Registrieren – Würfelblock';
   app.innerHTML = `
     <section class="sheet auth-wrap">
@@ -865,33 +1127,57 @@ function viewRegister() {
           <div class="field"><label for="rg-user">Benutzername</label><input type="text" id="rg-user" autocomplete="username" required minlength="3" maxlength="20" /></div>
           <div class="field"><label for="rg-display">Anzeigename (steht auf dem Spielbogen)</label><input type="text" id="rg-display" maxlength="20" value="${esc(defaultName())}" /></div>
           <div class="field"><label for="rg-pass">Passwort (mind. 8 Zeichen)</label><input type="password" id="rg-pass" autocomplete="new-password" required minlength="8" /></div>
-          <div class="btn-row"><button class="btn red big" type="submit">Registrieren</button></div>
+          <div class="btn-row"><button class="btn red big" type="submit" id="rg-submit"${registrationPending ? ' disabled' : ''}>Registrieren</button></div>
           <p class="error-text" id="rg-error"></p>
         </form>
         <p class="auth-alt">Schon ein Konto? <a href="#/login">Anmelden</a></p>
       </div>
     </section>`;
+  const submit = latestSubmission();
   document.getElementById('reg-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    // Ein erneutes Absenden würde denselben Namen ein zweites Mal anlegen wollen (409) und den Erfolg verdecken.
+    if (registrationPending) return;
+    registrationPending = true;
+    document.getElementById('rg-submit').disabled = true;
     const errEl = document.getElementById('rg-error');
     errEl.textContent = '';
     const username = document.getElementById('rg-user').value.trim();
     const display = document.getElementById('rg-display').value.trim() || username;
+    const isLatest = submit();
+    const attempt = ++signInsSubmitted;
     try {
       const data = await api.register(username, display, document.getElementById('rg-pass').value);
-      setSession(data.token, data.user);
-      renderNav();
+      if (!signedIn(attempt, data, isCurrentView(navigation) && isLatest())) return;
       toast(`Willkommen, ${data.user.displayName}! Dein Konto ist bereit.`);
       location.hash = '#/';
     } catch (err) {
-      errEl.textContent = err.message;
+      if (!isCurrentView(navigation) || !isLatest()) return;
+      errEl.textContent = err.message || 'Registrierung fehlgeschlagen.';
+    } finally {
+      registrationPending = false;
+      finishPending('rg-submit');
     }
   });
 }
 
 // ===== Einstellungen =====
 
+// Pro Tab läuft höchstens eine Namens- und eine Passwortänderung; ihr Knopf bleibt so lange gesperrt,
+// auch wenn Einstellungen zwischendurch neu geöffnet werden.
+let profileSavePending = false;
+let passwordChangePending = false;
+// Zählt übernommene Namensänderungen, damit ein älteres /auth/me sie nicht zurücksetzt.
+let profileSavesApplied = 0;
+
+function finishPending(buttonId) {
+  const button = document.getElementById(buttonId);
+  if (button) button.disabled = false;
+}
+
 async function viewSettings() {
+  const navigation = navigationGeneration;
+  const session = getSession();
   document.title = 'Einstellungen – Würfelblock';
   const user = getStoredUser();
   const inkKey = localStorage.getItem('wb_ink') || 'blau';
@@ -903,13 +1189,13 @@ async function viewSettings() {
         <div class="sheet-body">
           <form id="profile-form">
             <div class="field"><label for="st-display">Anzeigename</label><input type="text" id="st-display" maxlength="20" value="${esc(user.displayName)}" /></div>
-            <div class="btn-row"><button class="btn small" type="submit">Speichern</button></div>
+            <div class="btn-row"><button class="btn small" type="submit" id="st-save"${profileSavePending ? ' disabled' : ''}>Speichern</button></div>
           </form>
           <hr class="divider" />
           <form id="pass-form">
             <div class="field"><label for="st-oldpass">Aktuelles Passwort</label><input type="password" id="st-oldpass" autocomplete="current-password" required /></div>
             <div class="field"><label for="st-newpass">Neues Passwort (mind. 8 Zeichen)</label><input type="password" id="st-newpass" autocomplete="new-password" required minlength="8" /></div>
-            <div class="btn-row"><button class="btn small" type="submit">Passwort ändern</button></div>
+            <div class="btn-row"><button class="btn small" type="submit" id="st-pass-save"${passwordChangePending ? ' disabled' : ''}>Passwort ändern</button></div>
           </form>
           <p class="error-text" id="st-error"></p>
         </div>
@@ -959,34 +1245,58 @@ async function viewSettings() {
   if (user) {
     document.getElementById('profile-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      // Das Formular gehört zum angezeigten Konto – nie mit einer anderen Sitzung absenden.
+      if (session !== getSession()) { route(); return; }
+      if (profileSavePending) return;
+      profileSavePending = true;
+      document.getElementById('st-save').disabled = true;
       const errEl = document.getElementById('st-error');
       errEl.textContent = '';
       try {
         const data = await api.updateProfile(document.getElementById('st-display').value.trim());
-        setSession(getSession(), data.user);
+        // Gespeichert ist gespeichert – auch wenn die Ansicht inzwischen gewechselt hat.
+        if (session !== getSession()) return;
+        profileSavesApplied++;
+        setSession(session, data.user);
         renderNav();
+        if (!isCurrentView(navigation)) return;
         toast('Anzeigename gespeichert!');
       } catch (err) {
+        if (!isCurrentView(navigation)) return;
         errEl.textContent = err.message;
+      } finally {
+        profileSavePending = false;
+        finishPending('st-save');
       }
     });
 
     document.getElementById('pass-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (session !== getSession()) { route(); return; }
+      if (passwordChangePending) return;
+      passwordChangePending = true;
+      document.getElementById('st-pass-save').disabled = true;
       const errEl = document.getElementById('st-error');
       errEl.textContent = '';
       try {
         await api.changePassword(document.getElementById('st-oldpass').value, document.getElementById('st-newpass').value);
+        if (!isCurrentView(navigation)) return;
         document.getElementById('pass-form').reset();
         toast('Passwort geändert!');
       } catch (err) {
+        if (!isCurrentView(navigation)) return;
         errEl.textContent = err.message;
+      } finally {
+        passwordChangePending = false;
+        finishPending('st-pass-save');
       }
     });
 
     // Historie & Statistik laden
     try {
       const { games, stats } = await api.history();
+      // Gehört zur noch offenen Seite und ihrem Formular, auch wenn ein anderer Tab das Token erneuert hat.
+      if (!isCurrentView(navigation)) return;
       const statHTML = stats.length
         ? `<div class="stats-row">${stats
             .map(
@@ -1022,10 +1332,8 @@ async function viewSettings() {
           </table>
         </div></section>`;
     } catch (err) {
-      if (err.status === 401) {
-        setSession(null);
-        renderNav();
-      }
+      // Eine abgelaufene Sitzung endet auch, wenn der Nutzer Einstellungen schon verlassen hat.
+      if (err.status === 401 && session === getSession()) endSession();
     }
   }
 }
@@ -1034,16 +1342,17 @@ async function viewSettings() {
 
 function route() {
   stopPolling();
-  const hash = location.hash || '#/';
-  const gameMatch = hash.match(/^#\/game\/([A-Za-z0-9]+)/);
-  const watchMatch = hash.match(/^#\/watch\/([A-Za-z0-9]+)/);
+  closeEntryModal();
+  const hash = currentHash();
+  routedHash = hash;
+  const gameMatch = hash.match(/^#\/(game|watch)\/(.*)$/);
 
   if (gameMatch) {
-    const code = gameMatch[1].toUpperCase();
-    // Ohne Spieler-Token ist die Spielansicht automatisch Zuschauermodus.
-    viewGame(code, !playerTokenFor(code));
-  } else if (watchMatch) {
-    viewGame(watchMatch[1].toUpperCase(), true);
+    const spectator = gameMatch[1] === 'watch';
+    const code = gameMatch[2].toUpperCase();
+    // Ohne Platz auf diesem Gerät ist der Spiellink eine Einladung: erst beitreten.
+    if (GAME_CODE.test(code) && (spectator || playerTokenFor(code))) viewGame(code, spectator);
+    else viewLanding(code);
   } else if (hash.startsWith('#/login')) {
     viewLogin();
   } else if (hash.startsWith('#/register')) {
@@ -1058,12 +1367,17 @@ function route() {
 
 // Session beim Start validieren (Token könnte abgelaufen sein).
 async function validateSession() {
-  if (!getSession()) return;
+  const session = getSession();
+  if (!session) return;
+  const profileSaves = profileSavesApplied;
   try {
     const data = await api.me();
-    setSession(getSession(), data.user);
+    if (session !== getSession()) return;
+    // Ein inzwischen gespeicherter Anzeigename ist neuer als diese Antwort.
+    if (profileSaves === profileSavesApplied) setSession(session, data.user);
   } catch (err) {
-    if (err.status === 401) setSession(null);
+    if (session !== getSession()) return;
+    if (err.status === 401) endSession();
   }
   renderNav();
 }
@@ -1073,3 +1387,9 @@ renderNav();
 route();
 validateSession();
 window.addEventListener('hashchange', route);
+// An- oder Abmeldung in einem anderen Tab: nur die Navigation nachziehen. Offene Seiten werden nicht neu
+// aufgebaut, damit Eingaben und laufende Rückmeldungen erhalten bleiben (wie bisher). Ein offenes
+// Einstellungsformular einer anderen Sitzung speichert nichts, sondern zeigt beim Absenden das aktuelle Konto.
+window.addEventListener('storage', (e) => {
+  if (e.key === null || e.key === 'wb_session' || e.key === 'wb_user') renderNav();
+});

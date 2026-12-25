@@ -1,27 +1,37 @@
-// End-to-End-Test gegen einen lokal laufenden Dev-Server (npm run dev).
-// Ausführen: node tests/api.test.mjs   (BASE-URL via env BASE überschreibbar)
+// End-to-End-Test gegen einen Dev-Server.
+// Ausführen: npm run test:api (startet eigenen Server) oder BASE=… node tests/api.test.mjs
 
 import assert from 'node:assert/strict';
 
 const BASE = process.env.BASE || 'http://localhost:8788';
 
-async function call(method, path, { body, session, playerToken } = {}) {
+async function call(method, path, { body, rawBody, session, playerToken } = {}) {
   const headers = {};
   if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (session) headers.Authorization = `Bearer ${session}`;
   if (playerToken) headers['X-Player-Token'] = playerToken;
-  const res = await fetch(`${BASE}/api${path}`, { method, headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const res = await fetch(`${BASE}/api${path}`, {
+    method, headers, body: rawBody ?? (body !== undefined ? JSON.stringify(body) : undefined),
+    signal: AbortSignal.timeout(10000),
+  });
   const data = res.status === 204 ? null : await res.json();
-  return { status: res.status, data };
+  return { status: res.status, data, cacheControl: res.headers.get('Cache-Control') };
 }
 
 // Server erreichbar?
 try {
-  await fetch(BASE, { signal: AbortSignal.timeout(3000) });
+  const res = await fetch(BASE, { signal: AbortSignal.timeout(3000) });
+  assert.equal(res.status, 200, 'Dev-Server liefert Startseite');
 } catch {
-  console.log(`⚠ api.test übersprungen: kein Dev-Server unter ${BASE} (mit "npm run dev" starten).`);
-  process.exit(0);
+  console.error(`api.test: kein funktionierender Dev-Server unter ${BASE}. Mit "npm run test:api" starten.`);
+  process.exit(1);
 }
+
+for (const mode of ['constructor', '__proto__', 'toString']) {
+  const res = await call('POST', '/games', { body: { mode, name: 'Testerin' } });
+  assert.equal(res.status, 400, `Ungültiger Spielmodus ${mode} wird abgelehnt`);
+}
+assert.equal((await call('GET', '/games/%ZZ/state')).status, 400, 'Ungültiges URL-Encoding ist kein Serverfehler');
 
 const stamp = Date.now().toString(36);
 
@@ -101,6 +111,7 @@ res = await call('GET', `/games/${code}/state`);
 const version = res.data.version;
 res = await call('GET', `/games/${code}/state?since=${version}`);
 assert.equal(res.status, 204, 'Polling liefert 204 ohne Änderung');
+assert.equal(res.cacheControl, 'no-store', 'Polling wird nicht gecacht');
 
 // --- Komplettes Spiel zu Ende spielen (beide Spieler, alle Felder) ---
 const cats = res2catList();
@@ -138,14 +149,61 @@ assert.equal(Object.keys(res.data.state.players[0].scores).length, 13, 'Kniffel-
 
 // ===== Analogmodus (Hauptnutzung): analog würfeln, digital eintragen =====
 
-res = await call('POST', '/games', { body: { mode: 'kniffel', name: 'Melanie' } });
+res = await call('POST', '/games', { body: { mode: 'kniffel', name: 'Melanie' }, session });
 assert.equal(res.status, 201, 'Analogspiel anlegen');
 const mCode = res.data.code;
 const mHost = res.data.playerToken;
 assert.equal(res.data.state.entry, 'manual', 'Standard ist Analogmodus');
 assert.equal(res.data.state.status, 'playing', 'Analogspiel läuft sofort');
 
+for (const [method, path] of [
+  ['POST', '/auth/register'], ['POST', '/auth/login'], ['POST', '/auth/password'],
+  ['PATCH', '/auth/me'], ['POST', '/games'],
+  ['POST', `/games/${mCode}/join`], ['POST', `/games/${mCode}/action`],
+]) {
+  for (const rawBody of ['null', '[]', '42', '"text"', '{']) {
+    const invalid = await call(method, path, { rawBody, session, playerToken: mHost });
+    assert.equal(invalid.status, 400, `${method} ${path}: ${rawBody} wird abgelehnt`);
+    assert.equal(invalid.data.error, 'Der Request muss ein gültiges JSON-Objekt enthalten.',
+      `${method} ${path}: ${rawBody} scheitert an der Body-Prüfung`);
+    assert.equal(invalid.cacheControl, 'no-store', 'Fehler wird nicht gecacht');
+  }
+}
+
 // Beitritt jederzeit möglich (kein Lobby-Zwang).
+// Beitritt, dessen Antwort verloren ging: dieselbe joinId liefert denselben Platz, eine andere nicht.
+{
+  const joinId = 'ab'.repeat(16);
+  const { data: { code: rCode } } = await call('POST', '/games', { body: { mode: 'kniffel', name: 'Host' } });
+  const join = (name, id) => call('POST', `/games/${rCode}/join`, { body: { name, joinId: id } });
+  const lost = await join('Paula', joinId);
+  const retry = await join('Paula', joinId);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.data.playerToken, lost.data.playerToken);
+  assert.equal(retry.data.state.players.length, 2);
+  assert.ok(!JSON.stringify(retry.data).includes(joinId), 'joinId bleibt geheim');
+  assert.equal((await join('Paula', 'cd'.repeat(16))).status, 400);
+  for (const malformed of [{ length: 32 }, [joinId], joinId.toUpperCase(), 7]) {
+    const other = await join('Andere', malformed);
+    assert.equal(other.status, 200);
+    assert.notEqual(other.data.playerToken, lost.data.playerToken, 'nur eine gültige joinId findet den Platz');
+    await call('POST', `/games/${rCode}/action`, { body: { type: 'leave' }, playerToken: other.data.playerToken });
+  }
+  // Name nach der verlorenen Antwort geändert: Es bleibt der Platz mit dem ersten Namen.
+  const edited = await join('Pauline', joinId);
+  assert.equal(edited.data.playerToken, lost.data.playerToken);
+  assert.equal(edited.data.name, 'Paula');
+  assert.deepEqual(edited.data.state.players.map((p) => p.name), ['Host', 'Paula']);
+
+  // Ein wiederholter +50-Bonus zählt nur einmal.
+  const act = (body) => call('POST', `/games/${rCode}/action`, { body, playerToken: lost.data.playerToken });
+  await act({ type: 'enter', category: 'kniffel', value: 50 });
+  assert.equal((await act({ type: 'extraBonus', previous: 0 })).status, 200);
+  assert.equal((await act({ type: 'extraBonus', previous: 0 })).status, 400);
+  const removed = await act({ type: 'extraBonus', remove: true, previous: 1 });
+  assert.equal(removed.data.state.players[1].extraYahtzees, 0);
+}
+
 res = await call('POST', `/games/${mCode}/join`, { body: { name: 'Peter' } });
 assert.equal(res.status, 200, 'Beitritt ins laufende Analogspiel');
 const mGuest = res.data.playerToken;
@@ -217,6 +275,8 @@ for (const [playerIndex, token] of [[0, mHost], [1, mGuest]].map((x) => x)) {
 assert.equal(mState.status, 'finished', 'Analogspiel automatisch beendet');
 assert.equal(mState.results.length, 2, 'Analog: Ergebnisliste');
 assert.equal(mState.results[0].name, 'Melanie', 'Analog: Melanie gewinnt (53+35+50... > 23)');
+res = await call('GET', '/history', { session });
+assert.equal(res.data.games.filter((g) => g.game_code === mCode).length, 1, 'Analog: genau ein protokolliertes Ergebnis');
 
 // Auch nach dem automatischen Ende kann ein Fehler rückgängig gemacht werden.
 res = await call('POST', `/games/${mCode}/action`, {
@@ -226,12 +286,16 @@ res = await call('POST', `/games/${mCode}/action`, {
 assert.equal(res.status, 200, 'Analog: Eintrag nach Spielende rückgängig machen');
 assert.equal(res.data.state.status, 'playing', 'Analog: Spiel für Korrektur wieder geöffnet');
 assert.equal(res.data.state.players[0].scores.ones, null, 'Analog: Feld nach Ende wieder leer');
+res = await call('GET', '/history', { session });
+assert.equal(res.data.games.some((g) => g.game_code === mCode), false, 'Analog: Ergebnis nach Wiederöffnung entfernt');
 res = await call('POST', `/games/${mCode}/action`, {
   body: { type: 'enter', category: 'ones', value: 3 },
   playerToken: mHost,
 });
 assert.equal(res.status, 200, 'Analog: Korrektur nach Spielende neu eintragen');
 assert.equal(res.data.state.status, 'finished', 'Analog: Spiel nach Korrektur wieder beendet');
+res = await call('GET', '/history', { session });
+assert.equal(res.data.games.filter((g) => g.game_code === mCode).length, 1, 'Analog: neu beendet ohne doppelte Historie');
 
 // Nach Spielende kein Beitritt mehr.
 res = await call('POST', `/games/${mCode}/join`, { body: { name: 'Spät' } });
@@ -250,6 +314,8 @@ assert.ok(res.data.state.log.every((e) => e.id != null && e.canRevert), 'Analog:
 
 // Revert auf einen früheren Protokolleintrag.
 const joinLog = res.data.state.log.find((e) => e.text.includes('Peter ist dem Spiel beigetreten'));
+const historyAfterReset = await call('GET', '/history', { session });
+assert.equal(historyAfterReset.data.games.some((g) => g.game_code === mCode), false, 'Analog: Reset entfernt Ergebnis');
 assert.ok(joinLog, 'Analog: Beitritts-Log gefunden');
 res = await call('POST', `/games/${mCode}/action`, { body: { type: 'enter', category: 'ones', value: 5 }, playerToken: mHost });
 assert.equal(res.data.state.players[0].scores.ones, 5);
@@ -268,6 +334,13 @@ res = await call('POST', `/games/${pCode}/action`, { body: { type: 'addSeat', na
 assert.equal(res.status, 200, 'Papierblock: Platz hinzufügen');
 assert.equal(res.data.state.players.length, 2, 'Papierblock: zwei Spieler');
 assert.equal(res.data.state.players[1].name, 'Oma');
+
+// Der Host meint eine Person, an deren Stelle inzwischen jemand anderes steht.
+res = await call('POST', `/games/${pCode}/action`, {
+  body: { type: 'enter', category: 'ones', value: 3, forPlayer: 1, forName: 'Jemand' },
+  playerToken: pHost,
+});
+assert.equal(res.status, 400, 'Papierblock: falscher Name wird abgelehnt');
 
 res = await call('POST', `/games/${pCode}/action`, {
   body: { type: 'enter', category: 'ones', value: 3, forPlayer: 1 },
@@ -289,6 +362,21 @@ assert.equal(res.status, 400, 'Ohne Papierblock kein Eintrag für andere');
 res = await call('POST', `/games/${nCode}/action`, { body: { type: 'addSeat', name: 'X' }, playerToken: nHost });
 assert.equal(res.status, 400, 'Ohne Papierblock kein Platz hinzufügen');
 
+// Gleichzeitige Beitritte und unabhängige Einträge dürfen sich nicht überschreiben.
+const joined = await Promise.all(['Anna', 'Berta'].map((name) =>
+  call('POST', `/games/${nCode}/join`, { body: { name } })
+));
+assert.ok(joined.every((r) => r.status === 200), 'Gleichzeitige Beitritte werden wiederholt');
+const entered = await Promise.all(joined.map((r, i) =>
+  call('POST', `/games/${nCode}/action`, {
+    body: { type: 'enter', category: 'ones', value: i + 1 }, playerToken: r.data.playerToken,
+  })
+));
+assert.ok(entered.every((r) => r.status === 200), 'Gleichzeitige Einträge werden wiederholt');
+res = await call('GET', `/games/${nCode}/state`);
+assert.equal(res.data.state.players.find((p) => p.name === 'Anna').scores.ones, 1);
+assert.equal(res.data.state.players.find((p) => p.name === 'Berta').scores.ones, 2);
+
 // --- Einstellungen: Name & Passwort ändern ---
 res = await call('PATCH', '/auth/me', { body: { displayName: 'Neuer Name' }, session });
 assert.equal(res.data.user.displayName, 'Neuer Name', 'Anzeigename geändert');
@@ -297,5 +385,8 @@ res = await call('POST', '/auth/password', { body: { oldPassword: 'geheim123', n
 assert.equal(res.status, 200, 'Passwort geändert');
 res = await call('POST', '/auth/login', { body: { username: `tester_${stamp}`, password: 'nochGeheimer1' } });
 assert.equal(res.status, 200, 'Login mit neuem Passwort');
+const secondSession = res.data.token;
+await call('POST', '/auth/logout', { session: secondSession });
+assert.equal((await call('GET', '/auth/me', { session: secondSession })).status, 401, 'Logout entwertet Sitzung');
 
 console.log('✔ api.test: kompletter Spiel- und Kontozyklus erfolgreich durchgespielt.');
