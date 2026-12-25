@@ -31,6 +31,18 @@ export function playerTokenFor(code) {
 
 export function setPlayerToken(code, token) {
   localStorage.setItem(`wb_player_${code}`, token);
+  sessionStorage.removeItem(`wb_join_${code}`);
+}
+
+/** Kennung des laufenden Beitritts in diesem Tab. Sie bleibt gleich, bis der Platz bestätigt ist. */
+function joinIdFor(code) {
+  const key = `wb_join_${code}`;
+  let id = sessionStorage.getItem(key);
+  if (!id) {
+    id = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    sessionStorage.setItem(key, id);
+  }
+  return id;
 }
 
 export function removePlayerToken(code) {
@@ -44,21 +56,35 @@ export class ApiError extends Error {
   }
 }
 
+// status 0: Es kam keine vollständige Antwort. Ob der Server die Anfrage verarbeitet hat, ist offen.
+const connectionError = () => new ApiError('Keine Verbindung zum Server.', 0);
+const REQUEST_TIMEOUT = 10_000;
+
 async function call(method, path, body, extraHeaders = {}) {
   const headers = { ...extraHeaders };
   const session = getSession();
   if (session) headers.Authorization = `Bearer ${session}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-  const res = await fetch(`/api${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 204) return null;
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.error || `Fehler ${res.status}`, res.status);
-  return data;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+  try {
+    const res = await fetch(`/api${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    }).catch(() => { throw connectionError(); });
+    if (res.status === 204) return null;
+    const data = await res.json().catch(() => {
+      if (res.ok) throw connectionError();
+      return {};
+    });
+    if (!res.ok) throw new ApiError(data.error || `Fehler ${res.status}`, res.status);
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export const api = {
@@ -72,7 +98,7 @@ export const api = {
 
   createGame: (mode, name, entry, hostPaper = false) =>
     call('POST', '/games', { mode, name, entry, hostPaper: !!hostPaper }),
-  joinGame: (code, name) => call('POST', `/games/${encodeURIComponent(code)}/join`, { name }),
+  joinGame: (code, name) => call('POST', `/games/${encodeURIComponent(code)}/join`, { name, joinId: joinIdFor(code) }),
   // Eine offene Spielansicht übergibt den Platz, mit dem sie geöffnet wurde.
   gameState: (code, since, token = playerTokenFor(code)) => {
     const query = since ? `?since=${since}` : '';

@@ -38,7 +38,7 @@ export function newGameState(mode, entry = 'manual', options = {}) {
   };
 }
 
-export function addPlayer(state, name, userId) {
+export function addPlayer(state, name, userId, joinId = null) {
   const joinable = state.status === 'lobby' || (state.entry === 'manual' && state.status === 'playing');
   if (!joinable) throw new GameError(state.status === 'finished' ? 'Das Spiel ist schon beendet.' : 'Das Spiel läuft bereits.');
   if (state.players.length >= MAX_PLAYERS) throw new GameError('Das Spiel ist voll (max. 8 Spieler).');
@@ -51,6 +51,7 @@ export function addPlayer(state, name, userId) {
     userId: userId || null,
     scores: emptyScores(state.mode),
     extraYahtzees: 0,
+    joinId, // geheim wie der Token: damit holt sich ein wiederholter Beitritt denselben Platz
   };
   state.players.push(player);
   pushLog(state, `${name} ist dem Spiel beigetreten.`);
@@ -190,7 +191,18 @@ function resolveManualTarget(state, actorIndex, action) {
   if (!Number.isInteger(target) || target < 0 || target >= state.players.length) {
     throw new GameError('Unbekannter Spieler.');
   }
+  // Tritt jemand aus, rücken die Spalten auf. Der Name stellt sicher, dass die gemeinte noch dort steht.
+  if (action.forName != null && state.players[target].name !== action.forName) {
+    throw new GameError('Die Spielerliste hat sich geändert. Bitte das Feld neu auswählen.');
+  }
   return target;
+}
+
+/** Eine Änderung gilt nur für den Wert, den man dabei vor sich hatte (`previous`). */
+function requireUnchanged(score, action) {
+  if (action.previous !== undefined && action.previous !== score) {
+    throw new GameError('Der Wert wurde inzwischen geändert.');
+  }
 }
 
 function resetScores(state) {
@@ -296,6 +308,7 @@ function applyGameAction(state, token, action) {
       const player = state.players[index];
       const previous = player.scores[cat];
       if (previous !== null && !overwrite) throw new GameError('Dieses Feld ist schon ausgefüllt.');
+      requireUnchanged(previous, action);
       const value = Number(action.value);
       if (!validManualScore(state.mode, cat, value)) {
         throw new GameError(`${value} ist bei „${CAT_NAMES[state.mode][cat]}“ nicht möglich.`);
@@ -333,6 +346,7 @@ function applyGameAction(state, token, action) {
       if (!allCategories(state.mode).includes(cat)) throw new GameError('Unbekanntes Feld.');
       const player = state.players[index];
       if (player.scores[cat] === null) throw new GameError('Dieses Feld ist noch leer.');
+      requireUnchanged(player.scores[cat], action);
       player.scores[cat] = null;
       if (cat === 'kniffel') player.extraYahtzees = 0;
       const byHost = index !== actor;
@@ -354,6 +368,8 @@ function applyGameAction(state, token, action) {
       if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
       const player = state.players[index];
       const byHost = index !== actor;
+      // Sonst zählt ein nach verlorener Antwort wiederholter Bonus doppelt.
+      requireUnchanged(player.extraYahtzees, action);
       if (action.remove === true) {
         if (player.extraYahtzees < 1) throw new GameError('Es ist kein Kniffel-Bonus verbucht.');
         player.extraYahtzees--;

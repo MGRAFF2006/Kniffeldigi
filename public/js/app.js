@@ -267,6 +267,8 @@ function viewLanding(inviteCode = null) {
       if (isCurrentView(navigation) || !playerTokenFor(data.code)) setPlayerToken(data.code, data.playerToken);
       if (!isCurrentView(navigation)) return;
       openGame(data.code);
+      // Kam nur die Antwort auf einen früheren Versuch nicht an, gilt der Platz mit dem Namen von damals.
+      if (data.name && data.name !== playerName) toast(`Du bist schon als „${data.name}“ dabei.`);
     } catch (err) {
       if (!isCurrentView(navigation)) return;
       joinError.textContent = err.message;
@@ -357,7 +359,7 @@ function stopPolling() {
 async function viewGame(code, spectator) {
   // Der Platz gehört zur Spielansicht: ein Beitritt in einem anderen Tab ersetzt den
   // gemeinsamen gespeicherten Token, darf aber nicht für diese Ansicht weiterspielen.
-  const game = { code, version: 0, spectator, token: spectator ? null : playerTokenFor(code) };
+  const game = { code, version: 0, spectator, token: spectator ? null : playerTokenFor(code), requests: 0, answered: 0 };
   currentGame = game;
   document.title = `Spiel ${code} – Würfelblock`;
   app.innerHTML = '<p class="muted loading"><span class="spin">🎲</span> Spiel wird geladen …</p>';
@@ -376,33 +378,66 @@ async function viewGame(code, spectator) {
     poller = setInterval(pollGame, 1500);
   } catch (err) {
     if (!isCurrentGame(game)) return;
-    app.innerHTML = `
-      <section class="sheet auth-wrap"><div class="sheet-head"><h2>Hoppla</h2></div>
-      <div class="sheet-body"><p>${esc(err.message)}</p>
-      <div class="btn-row"><a class="btn" href="#/">Zur Startseite</a></div></div></section>`;
+    showGameError(err.message);
   }
+}
+
+function showGameError(message) {
+  stopPolling();
+  closeEntryModal();
+  app.innerHTML = `
+    <section class="sheet auth-wrap"><div class="sheet-head"><h2>Hoppla</h2></div>
+    <div class="sheet-body"><p>${esc(message)}</p>
+    <div class="btn-row"><a class="btn" href="#/">Zur Startseite</a></div></div></section>`;
+}
+
+// Zeigt statt „Live“, dass der Block gerade nicht aktualisiert wird. Antworten können sich überholen;
+// es zählt die zuletzt gesendete Anfrage.
+function setOffline(game, request, offline) {
+  if (request < game.answered) return;
+  game.answered = request;
+  if (!!game.offline === offline) return;
+  game.offline = offline;
+  const pill = document.getElementById('game-status');
+  if (pill) pill.outerHTML = statusPillHTML(game);
+}
+
+function statusPillHTML({ status, offline }) {
+  const [cls, text] = offline
+    ? ['offline', 'Keine Verbindung']
+    : { lobby: ['lobby', 'Lobby'], playing: ['live', '● Live'], finished: ['done', 'Beendet'] }[status];
+  return `<span class="statuspill ${cls}" id="game-status">${text}</span>`;
 }
 
 async function pollGame() {
   const game = currentGame;
   if (!game || rollAnimation || !isCurrentGame(game)) return;
+  const request = ++game.requests;
   try {
     const data = await api.gameState(game.code, game.version, game.token);
-    if (data && isCurrentGame(game) && data.version > game.version) {
+    if (!isCurrentGame(game)) return;
+    setOffline(game, request, false);
+    if (data && data.version > game.version) {
       game.version = data.version;
       renderGame(data.state);
     }
-  } catch {
-    /* Netzwerk-Aussetzer beim Pollen still ignorieren */
+  } catch (err) {
+    if (!isCurrentGame(game)) return;
+    if (err.status === 404) showGameError(err.message);
+    else setOffline(game, request, true);
   }
 }
 
-async function doAction(action, { animateRoll = false } = {}) {
+/** Liefert true, wenn der Server die Aktion ausgeführt hat. */
+async function doAction(action, { animateRoll = false, onError = (err) => toast(err.message, true) } = {}) {
   const game = currentGame;
-  if (!game || !isCurrentGame(game)) return;
+  if (!game || !isCurrentGame(game)) return false;
+  const request = ++game.requests;
   try {
     const data = await api.gameAction(game.code, action, game.token);
-    if (!isCurrentGame(game) || data.version < game.version) return;
+    if (!isCurrentGame(game)) return true;
+    setOffline(game, request, false);
+    if (data.version < game.version) return true;
     game.version = data.version;
     clearTimeout(rollAnimation);
     rollAnimation = null;
@@ -417,9 +452,12 @@ async function doAction(action, { animateRoll = false } = {}) {
     } else {
       renderGame(data.state);
     }
+    return true;
   } catch (err) {
-    if (!isCurrentGame(game)) return;
-    toast(err.message, true);
+    if (!isCurrentGame(game)) return false;
+    setOffline(game, request, err.status === 0);
+    onError(err);
+    return false;
   }
 }
 
@@ -561,13 +599,8 @@ function renderGame(state) {
   const manualPick = manual && isPlayer && state.status !== 'lobby';
   const totalCats = allCategories(state.mode).length;
 
-  const statusPill =
-    state.status === 'lobby'
-      ? '<span class="statuspill lobby">Lobby</span>'
-      : state.status === 'playing'
-        ? '<span class="statuspill live">● Live</span>'
-        : '<span class="statuspill done">Beendet</span>';
-
+  game.status = state.status;
+  game.state = state;
   // --- Würfelbereich / Analog-Panel ---
   let trayHTML = '';
   if (manual && state.status === 'playing') {
@@ -718,7 +751,7 @@ function renderGame(state) {
     <div class="game-top">
       <h1>${state.modeName} ${spectator ? '· Zuschauermodus' : ''}${state.hostPaper && !spectator ? ' · Papierblock' : ''}</h1>
       <div class="game-top-meta">
-        ${statusPill}
+        ${statusPillHTML(game)}
         <span class="codebadge" title="Spielcode">Code <span class="code">${esc(code)}</span></span>
       </div>
     </div>
@@ -785,16 +818,16 @@ function renderGame(state) {
   app.querySelectorAll('[data-extra-bonus]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const forPlayer = Number(btn.dataset.extraBonus);
-      if (confirm('Weiteren Kniffel gewürfelt? +50 Bonuspunkte werden verbucht.')) {
-        doAction({ type: 'extraBonus', ...(forPlayer !== state.you ? { forPlayer } : {}) });
-      }
+      const count = state.players[forPlayer].extraYahtzees;
+      if (confirm(`Weiteren Kniffel gewürfelt? +50 Bonuspunkte werden verbucht. Bisher verbucht: ${count} × +50.`)) changeBonus(state, forPlayer);
     });
   });
   app.querySelectorAll('[data-extra-bonus-minus]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const forPlayer = Number(btn.dataset.extraBonusMinus);
-      if (confirm('Einen Kniffel-Bonus (+50) zurücknehmen?')) {
-        doAction({ type: 'extraBonus', remove: true, ...(forPlayer !== state.you ? { forPlayer } : {}) });
+      const count = state.players[forPlayer].extraYahtzees;
+      if (confirm(`Einen Kniffel-Bonus (+50) zurücknehmen? Bisher verbucht: ${count} × +50.`)) {
+        changeBonus(state, forPlayer, { remove: true });
       }
     });
   });
@@ -825,11 +858,46 @@ function renderGame(state) {
       doAction({ type: 'addSeat', name: seatName });
     });
   }
+
+  if (openEntry) openEntry.gameRendered(state);
+  reportSavedBonus(game);
 }
 
 // ===== Analogmodus: Eingabe-Dialog =====
 
+let openEntry = null;
+
+/** Papierblock: Ziel einer Aktion. Der Name schützt davor, dass die Spalte inzwischen jemand anderem gehört. */
+function targetOptions(state, playerIndex) {
+  return playerIndex === state.you ? {} : { forPlayer: playerIndex, forName: state.players[playerIndex].name };
+}
+
+function changeBonus(state, playerIndex, options = {}) {
+  const game = currentGame;
+  const { name, extraYahtzees: previous } = state.players[playerIndex];
+  const wanted = previous + (options.remove ? -1 : 1);
+  game.lostBonus = null;
+  doAction({ type: 'extraBonus', previous, ...options, ...targetOptions(state, playerIndex) }, {
+    onError: (err) => {
+      toast(err.message, true);
+      if (err.status !== 0) return;
+      game.lostBonus = { name, wanted };
+      reportSavedBonus(game);
+    },
+  });
+}
+
+// Ging nur die Antwort verloren, steht der Bonus bald auf dem Block. Dann ersetzt diese Meldung den
+// Verbindungsfehler, damit niemand ihn ein zweites Mal verbucht oder zurücknimmt.
+function reportSavedBonus(game) {
+  const { name, wanted } = game.lostBonus ?? {};
+  if (!name || game.state.players.find((p) => p.name === name)?.extraYahtzees !== wanted) return;
+  game.lostBonus = null;
+  toast('Die Änderung am Kniffel-Bonus ist gespeichert.');
+}
+
 function closeEntryModal() {
+  openEntry = null;
   const el = document.getElementById('entry-modal');
   if (el) el.remove();
 }
@@ -843,7 +911,6 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
   const targetIndex = forPlayer == null ? state.you : forPlayer;
   const targetName = state.players[targetIndex]?.name || '';
   const forOther = targetIndex !== state.you;
-  const targetOpts = forOther ? { forPlayer: targetIndex } : {};
 
   const body = values
     ? `<div class="chip-grid">
@@ -873,6 +940,7 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
               : 'Was hast du gewürfelt? Punkte auswählen:'
         }</p>
         ${body}
+        <p class="error-text" id="entry-error" role="alert"></p>
         <div class="btn-row">
           ${editing ? '<button type="button" class="btn ghost small" id="entry-clear">↺ Eintrag rückgängig (Feld leeren)</button>' : ''}
           <button type="button" class="btn ghost small" id="entry-cancel">Abbrechen</button>
@@ -881,15 +949,61 @@ function openEntryModal(state, cat, current = null, forPlayer = null) {
     </div>`;
   document.body.appendChild(overlay);
 
-  const submit = (value) => {
-    closeEntryModal();
-    doAction({ type: 'enter', category: cat, value, overwrite: editing, ...targetOpts });
+  // Der Dialog schließt, sobald der Server gespeichert hat. Kam nur die Antwort nicht an, zeigt der
+  // nächste Abruf den Wert; bis dahin bleibt die Eingabe zum erneuten Senden offen. Hat sich das Feld
+  // anders geändert, schließt er ebenfalls: ein erneutes Senden würde den neueren Wert überschreiben.
+  let sent = null;
+  let latest = state;
+  const entry = {
+    gameRendered(newState) {
+      latest = newState;
+      const player = forOther ? newState.players.find((p) => p.name === targetName) : newState.players[newState.you];
+      if (!player) {
+        closeEntryModal();
+        toast(`${targetName} ist nicht mehr im Spiel.`, true);
+        return;
+      }
+      const value = player.scores[cat];
+      if (sent && value === sent.value) closeEntryModal();
+      else if (value !== current && !sent?.pending) {
+        closeEntryModal();
+        toast(`${catName} wurde inzwischen geändert: ${value === null ? 'Feld ist leer' : `${value} Punkte`}.`, true);
+      }
+    },
   };
+  openEntry = entry;
+
+  const send = async (type, value) => {
+    if (sent?.pending) return;
+    const request = { value, pending: true };
+    sent = request;
+    const errEl = overlay.querySelector('#entry-error');
+    const buttons = overlay.querySelectorAll('.chip, #entry-submit, #entry-clear');
+    errEl.textContent = '';
+    buttons.forEach((button) => { button.disabled = true; });
+    // Spalten können sich verschoben haben, seit der Dialog offen ist.
+    const index = forOther ? latest.players.findIndex((p) => p.name === targetName) : latest.you;
+    const action = { type, category: cat, previous: current, ...targetOptions(latest, index) };
+    if (type === 'enter') Object.assign(action, { value, overwrite: editing });
+    const saved = await doAction(action, {
+      onError: (err) => {
+        errEl.textContent = err.status === 0
+          ? 'Keine Verbindung zum Server. Noch nicht gespeichert – bitte erneut versuchen.'
+          : err.message;
+      },
+    });
+    request.pending = false;
+    if (openEntry !== entry) return;
+    if (saved) {
+      closeEntryModal();
+      return;
+    }
+    buttons.forEach((button) => { button.disabled = false; });
+    entry.gameRendered(latest);
+  };
+  const submit = (value) => send('enter', value);
   const clearBtn = overlay.querySelector('#entry-clear');
-  if (clearBtn) clearBtn.addEventListener('click', () => {
-    closeEntryModal();
-    doAction({ type: 'clear', category: cat, ...targetOpts });
-  });
+  if (clearBtn) clearBtn.addEventListener('click', () => send('clear', null));
   overlay.addEventListener('click', (e) => { if (e.target === overlay) closeEntryModal(); });
   overlay.querySelector('#entry-cancel').addEventListener('click', closeEntryModal);
   overlay.querySelectorAll('.chip').forEach((chip) => chip.addEventListener('click', () => submit(Number(chip.dataset.value))));
