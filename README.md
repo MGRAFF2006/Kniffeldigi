@@ -25,7 +25,7 @@ Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
 - **Einträge korrigieren:** Punkte ändern oder zurücknehmen, auch nach Spielende. Rangliste und protokollierte Ergebnisse werden neu berechnet.
 - **Digital würfeln:** Drei Würfe pro Zug, Würfel festhalten, Krypto-Zufall und Kniffel-Jokerregel.
 - **Konten und Historie:** Siege, Bestwerte und vergangene Ergebnisse für eingeloggte Spieler; Anzeigename, Passwort und Tintenfarbe sind einstellbar.
-- **Als App auf dem Startbildschirm:** Android installiert den Block über das Chrome-Menü, das iPhone über *Teilen → Zum Home-Bildschirm*. Das Startblatt führt zurück in die letzte Runde. Zum Spielen braucht auch die App eine Verbindung.
+- **Als App auf dem Startbildschirm:** Android installiert den Block über das Chrome-Menü, das iPhone über *Teilen → Zu Home-Bildschirm hinzufügen*. Das Startblatt führt zurück in die letzte Runde. Zum Spielen braucht auch die App eine Verbindung.
 - **Papier statt Dashboard:** Ein klassischer Wertungsblock mit handschriftlichen Namen und klar getrennten Spielerspalten.
 
 Live-Updates verwenden leichtgewichtiges Polling. Hat sich seit der letzten Version nichts geändert, antwortet die API mit `204`; WebSockets sind dafür nicht nötig.

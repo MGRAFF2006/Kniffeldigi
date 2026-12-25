@@ -300,7 +300,7 @@ test('analoger Kniffel-Abend: zwei Spieler, Korrektur, Zuschauer, Spielwechsel',
   assert.deepEqual(browserErrors, [], `Browserfehler:\n${browserErrors.join('\n')}`);
 });
 
-test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel', { timeout: 60_000 }, async () => {
+test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel', { timeout: 90_000 }, async () => {
   const errorsBefore = browserErrors.length;
   const host = await newPlayer('QR-Gastgeber', PHONE);
   const code = await createGame(host, 'Gastgeber');
@@ -334,9 +334,46 @@ test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel',
   await host.goBack();
   await host.waitForSelector('#qr-dialog', { state: 'detached' });
 
-  // Neustart der App: Das Startblatt führt zurück auf den eigenen Bogen.
+  // Langsames Netz: Der Dialog steht sofort da. Schließt man ihn, unterbricht der verspätete Code keine Eingabe.
+  const slow = await newPlayer('QR-Langsam', PHONE);
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await slow.route('**/vendor/qrcode.js', async (route) => { await held; await route.continue(); });
+  await createGame(slow, 'Dora');
+  await slow.click('#btn-qr');
+  await slow.getByText('QR-Code wird geladen').waitFor();
+  await slow.click('#qr-dialog button');
+  await slow.click('td.val.pick.manual[data-cat="chance"]');
+  const loaded = slow.waitForResponse('**/vendor/qrcode.js');
+  release();
+  await (await loaded).finished();
+  await slow.locator('#entry-value').pressSequentially('19');
+  assert.equal(await slow.locator('#qr-dialog').count(), 0);
+  assert.equal(await slow.inputValue('#entry-value'), '19');
+
+  // Ein offenes Startblatt zeigt das Spiel, das zuletzt in einem anderen Tab geöffnet wurde.
+  const otherTab = await slow.context().newPage();
+  await otherTab.goto(`${base}/#/`);
+  await otherTab.waitForSelector('#resume a');
+  const newest = await createGame(slow, 'Dora');
+  await otherTab.click(`text=Zurück zum Spiel ${newest}`);
+  await otherTab.waitForSelector('td.val.pick.manual');
+
+  // Ist der Platz weg, verschwindet auch der Link dorthin.
+  await slow.goto(`${base}/#/`);
+  await slow.waitForSelector('#resume a');
+  await slow.evaluate(async (code) => {
+    const headers = { 'Content-Type': 'application/json', 'X-Player-Token': localStorage.getItem(`wb_player_${code}`) };
+    await fetch(`/api/games/${code}/action`, { method: 'POST', headers, body: '{"type":"leave"}' });
+  }, newest);
+  await slow.waitForSelector('#resume a', { state: 'detached' });
+
+  // Neustart der App nachgestellt: Ihre Startadresse führt zurück auf den eigenen Bogen.
+  const manifest = await (await fetch(`${base}/manifest.webmanifest`)).json();
+  assert.equal(manifest.start_url, '/');
+  assert.ok(manifest.icons.some((icon) => icon.purpose === 'maskable' && icon.sizes === '512x512'));
   await guest.goto('about:blank');
-  await guest.goto(`${base}/`);
+  await guest.goto(new URL(manifest.start_url, base).href);
   await guest.click(`text=Zurück zum Spiel ${code}`);
   await guest.waitForSelector('td.val.pick.manual');
   assert.equal(codeFromUrl(guest), code);
