@@ -38,6 +38,7 @@ function fixture({ storage = new Map(), storageFull = false } = {}) {
   }
   for (const id of ['app', 'topnav', 'toast']) elements.set(id, new Element());
   const pending = [];
+  const tabStorage = new Map();
   const timeouts = new Map();
   const intervals = new Map();
   const renders = [];
@@ -61,6 +62,11 @@ function fixture({ storage = new Map(), storageFull = false } = {}) {
       },
       removeItem: key => storage.delete(key),
     },
+    sessionStorage: {
+      getItem: key => tabStorage.get(key) ?? null,
+      setItem: (key, value) => tabStorage.set(key, value),
+      removeItem: key => tabStorage.delete(key),
+    },
     fetch: (url, options) => new Promise((resolve, reject) => pending.push({
       url, options,
       resolve: (data, status = 200) => resolve({ status, ok: status < 400, json: async () => data }),
@@ -71,6 +77,7 @@ function fixture({ storage = new Map(), storageFull = false } = {}) {
     setInterval: callback => { intervals.set(++timerId, callback); return timerId; },
     clearInterval: id => intervals.delete(id),
     navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    crypto: globalThis.crypto, AbortController,
     window: { scrollTo() {}, addEventListener: (type, callback) => { windowListeners[type] = callback; } },
     console,
   };
@@ -103,7 +110,7 @@ function fixture({ storage = new Map(), storageFull = false } = {}) {
     await flush();
   }
   const click = (id, type = 'click') => elements.get(id).listeners[type]({ preventDefault() {} });
-  return { probe, take, open, navigate, flush, click, location, elements, renders, notices, timeouts, intervals, sandbox, pending, storage, storageEvent };
+  return { probe, take, open, navigate, flush, click, location, elements, renders, notices, timeouts, intervals, sandbox, pending, storage, tabStorage, storageEvent };
 }
 
 function game(code, version) {
@@ -112,7 +119,9 @@ function game(code, version) {
 
 function seated(code, version) {
   const data = game(code, version);
+  const scores = Object.fromEntries(rules.allCategories('kniffel').map((cat) => [cat, null]));
   data.state.you = 0;
+  data.state.players = [{ name: 'Ich', scores, extraYahtzees: 0, totals: rules.totals('kniffel', scores, 0) }];
   return data;
 }
 
@@ -939,4 +948,71 @@ test('a full or blocked storage never stops a sign-in from being sent or leaves 
     assert.notEqual(f.elements.get(error).textContent, '');
     assert.equal(f.location.hash, hash);
   }
+});
+
+test('a repeated join after a lost response sends the same join id; a confirmed seat ends it', async () => {
+  const f = fixture();
+  const join = () => {
+    f.elements.get('join-code').value = 'AAAAA';
+    f.elements.get('join-name').value = 'Peter';
+    f.click('btn-join');
+    const request = f.take();
+    return { request, id: JSON.parse(request.options.body).joinId };
+  };
+  f.navigate('#/');
+  const first = join();
+  assert.match(first.id, /^[0-9a-f]{32}$/);
+  first.request.reject(new TypeError('Failed to fetch'));
+  await f.flush();
+  assert.equal(f.elements.get('join-error').textContent, 'Keine Verbindung zum Server.');
+  const retry = join();
+  assert.equal(retry.id, first.id);
+  retry.request.resolve({ code: 'AAAAA', playerToken: 'seat' });
+  await f.flush();
+  assert.equal(f.storage.get('wb_player_AAAAA'), 'seat');
+  assert.equal(f.tabStorage.has('wb_join_AAAAA'), false);
+
+  const [a, b] = [fixture({ storage: f.storage }), fixture({ storage: f.storage })].map((tab) => {
+    tab.navigate('#/');
+    tab.elements.get('join-code').value = 'BBBBB';
+    tab.elements.get('join-name').value = 'Anna';
+    tab.click('btn-join');
+    return JSON.parse(tab.take().options.body).joinId;
+  });
+  assert.notEqual(a, b, 'two tabs ask for two seats');
+});
+
+test('a game deleted on the server stops polling instead of showing a stale board', async () => {
+  const f = fixture();
+  await f.open('AAAAA');
+  const poll = f.probe.pollGame();
+  f.take().resolve({ error: 'Kein Spiel mit diesem Code gefunden.' }, 404);
+  await poll;
+  assert.match(f.elements.get('app').innerHTML, /Kein Spiel mit diesem Code gefunden/);
+  assert.equal(f.intervals.size, 0);
+  assert.equal(f.probe.getGame(), null);
+});
+
+test('the connection badge follows the newest request, not the last response to arrive', async () => {
+  const f = fixture();
+  await f.open('AAAAA');
+  const offline = () => !!f.probe.getGame().offline;
+  const older = f.probe.pollGame();
+  const olderRequest = f.take();
+  const newer = f.probe.pollGame();
+  f.take().resolve(null, 204);
+  await newer;
+  olderRequest.reject(new TypeError('Failed to fetch'));
+  await older;
+  assert.equal(offline(), false, 'an older failure does not hide a working connection');
+
+  const lost = f.probe.pollGame();
+  f.take().reject(new TypeError('Failed to fetch'));
+  await lost;
+  assert.equal(offline(), true);
+  const action = f.probe.doAction({ type: 'reset' });
+  f.take().resolve({ error: 'Nein' }, 400);
+  await action;
+  assert.equal(offline(), false, 'a rejected action still proves the connection');
+  assert.match(f.elements.get('game-status').outerHTML, /Lobby/);
 });

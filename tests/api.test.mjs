@@ -171,6 +171,39 @@ for (const [method, path] of [
 }
 
 // Beitritt jederzeit möglich (kein Lobby-Zwang).
+// Beitritt, dessen Antwort verloren ging: dieselbe joinId liefert denselben Platz, eine andere nicht.
+{
+  const joinId = 'ab'.repeat(16);
+  const { data: { code: rCode } } = await call('POST', '/games', { body: { mode: 'kniffel', name: 'Host' } });
+  const join = (name, id) => call('POST', `/games/${rCode}/join`, { body: { name, joinId: id } });
+  const lost = await join('Paula', joinId);
+  const retry = await join('Paula', joinId);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.data.playerToken, lost.data.playerToken);
+  assert.equal(retry.data.state.players.length, 2);
+  assert.ok(!JSON.stringify(retry.data).includes(joinId), 'joinId bleibt geheim');
+  assert.equal((await join('Paula', 'cd'.repeat(16))).status, 400);
+  for (const malformed of [{ length: 32 }, [joinId], joinId.toUpperCase(), 7]) {
+    const other = await join('Andere', malformed);
+    assert.equal(other.status, 200);
+    assert.notEqual(other.data.playerToken, lost.data.playerToken, 'nur eine gültige joinId findet den Platz');
+    await call('POST', `/games/${rCode}/action`, { body: { type: 'leave' }, playerToken: other.data.playerToken });
+  }
+  // Name nach der verlorenen Antwort geändert: Es bleibt der Platz mit dem ersten Namen.
+  const edited = await join('Pauline', joinId);
+  assert.equal(edited.data.playerToken, lost.data.playerToken);
+  assert.equal(edited.data.name, 'Paula');
+  assert.deepEqual(edited.data.state.players.map((p) => p.name), ['Host', 'Paula']);
+
+  // Ein wiederholter +50-Bonus zählt nur einmal.
+  const act = (body) => call('POST', `/games/${rCode}/action`, { body, playerToken: lost.data.playerToken });
+  await act({ type: 'enter', category: 'kniffel', value: 50 });
+  assert.equal((await act({ type: 'extraBonus', previous: 0 })).status, 200);
+  assert.equal((await act({ type: 'extraBonus', previous: 0 })).status, 400);
+  const removed = await act({ type: 'extraBonus', remove: true, previous: 1 });
+  assert.equal(removed.data.state.players[1].extraYahtzees, 0);
+}
+
 res = await call('POST', `/games/${mCode}/join`, { body: { name: 'Peter' } });
 assert.equal(res.status, 200, 'Beitritt ins laufende Analogspiel');
 const mGuest = res.data.playerToken;
@@ -301,6 +334,13 @@ res = await call('POST', `/games/${pCode}/action`, { body: { type: 'addSeat', na
 assert.equal(res.status, 200, 'Papierblock: Platz hinzufügen');
 assert.equal(res.data.state.players.length, 2, 'Papierblock: zwei Spieler');
 assert.equal(res.data.state.players[1].name, 'Oma');
+
+// Der Host meint eine Person, an deren Stelle inzwischen jemand anderes steht.
+res = await call('POST', `/games/${pCode}/action`, {
+  body: { type: 'enter', category: 'ones', value: 3, forPlayer: 1, forName: 'Jemand' },
+  playerToken: pHost,
+});
+assert.equal(res.status, 400, 'Papierblock: falscher Name wird abgelehnt');
 
 res = await call('POST', `/games/${pCode}/action`, {
   body: { type: 'enter', category: 'ones', value: 3, forPlayer: 1 },

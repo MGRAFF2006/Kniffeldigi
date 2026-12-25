@@ -362,3 +362,156 @@ test('Einladung am Handy: beitreten, Code korrigieren, Zuschauer-Link', { timeou
   const unexpected = browserErrors.filter((error) => !error.includes('status of 404'));
   assert.deepEqual(unexpected, [], `Browserfehler:\n${unexpected.join('\n')}`);
 });
+
+test('Verbindungsabbruch: Eintrag und Beitritt gehen nicht verloren', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  const code = await createGame(host, 'Gastgeber');
+  const guest = await newPlayer('Gast', PHONE);
+  const status = (text) => guest.locator('#game-status', { hasText: text }).waitFor();
+  const error = 'Keine Verbindung zum Server.';
+  // Der Server verarbeitet die nächste passende Anfrage, aber die Antwort kommt nie an.
+  const loseNextResponse = (path) => guest.route(`**/api/games/${code}/${path}`, async (route) => {
+    await route.fetch();
+    await route.abort();
+  }, { times: 1 });
+
+  // Der Server legt den Platz an, das Handy erfährt davon nichts. Erneutes Antippen findet ihn wieder.
+  await guest.goto(`${base}/#/game/${code}`);
+  await guest.fill('#join-name', 'Gast');
+  await loseNextResponse('join');
+  await guest.click('#btn-join');
+  await guest.locator('#join-error', { hasText: error }).waitFor();
+  await guest.fill('#join-name', 'Gaston');
+  await guest.click('#btn-join');
+  await guest.waitForSelector('td.val.pick.manual');
+  await guest.getByText('Du bist schon als „Gast“ dabei.').waitFor();
+  assert.deepEqual(await guest.locator('.scoresheet thead .player-name').allTextContents(), ['Gast (du)', 'Gastgeber']);
+
+  // Offline: sichtbar getrennt, und der Dialog behält die Eingabe bis zum erneuten Versuch.
+  await guest.context().setOffline(true);
+  await status('Keine Verbindung');
+  await guest.click('td.val.pick.manual[data-cat="chance"]');
+  await guest.fill('#entry-value', '23');
+  await guest.click('#entry-submit');
+  await guest.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  assert.equal(await guest.inputValue('#entry-value'), '23');
+  await guest.context().setOffline(false);
+  await status('● Live');
+  await guest.click('#entry-submit');
+  await guest.waitForSelector('td.val.own-edit[data-cat="chance"][data-current="23"]');
+  assert.equal(await guest.locator('#entry-modal').count(), 0);
+
+  // Gespeichert, aber ohne Antwort: Der nächste Abruf bestätigt den Eintrag und schließt den Dialog.
+  await loseNextResponse('action');
+  await guest.click('td.val.pick.manual[data-cat="fullHouse"]');
+  await guest.click('#entry-modal .chip[data-value="25"]');
+  await guest.waitForSelector('td.val.own-edit[data-cat="fullHouse"][data-current="25"]');
+  await guest.locator('#entry-modal').waitFor({ state: 'detached' });
+  await expectSheet(host, 'Gastgeber sieht beide Einträge einmal', { 'Gast/Chance': 23, 'Gast/Endsumme': 48 });
+
+  // Ein Bonus, dessen Antwort verloren ging, zählt beim zweiten Antippen nicht noch einmal.
+  await enter(guest, 'kniffel', 50);
+  guest.on('dialog', (dialog) => dialog.accept());
+  await guest.route('**/state?**', (route) => route.abort());
+  await loseNextResponse('action');
+  await guest.click('[data-extra-bonus]');
+  await guest.getByText(error).waitFor();
+  await guest.click('[data-extra-bonus]');
+  await guest.getByText('Der Wert wurde inzwischen geändert.').waitFor();
+  await guest.unroute('**/state?**');
+  await expectSheet(guest, 'Gast sieht einen Bonus', { 'Gast/Endsumme': 148 });
+
+  // Zeigt der Abruf den Bonus, bevor die Anfrage scheitert, meldet die App ihn als gespeichert.
+  await guest.route('**/action', async (route) => {
+    await route.fetch();
+    await expectSheet(guest, 'Gast sieht den zweiten Bonus', { 'Gast/Endsumme': 198 });
+    await route.abort();
+  }, { times: 1 });
+  await guest.click('[data-extra-bonus]');
+  const saved = guest.getByText('Die Änderung am Kniffel-Bonus ist gespeichert.');
+  await saved.waitFor();
+
+  // Dasselbe beim Zurücknehmen, wenn der Abruf erst nach dem Fehler kommt.
+  await guest.route('**/state?**', (route) => route.abort());
+  await loseNextResponse('action');
+  await guest.click('[data-extra-bonus-minus]');
+  await guest.getByText(error).waitFor();
+  await guest.unroute('**/state?**');
+  await saved.waitFor();
+  await expectSheet(guest, 'Gast sieht einen Bonus weniger', { 'Gast/Endsumme': 148 });
+});
+
+test('Eingabe-Dialog: verschobene Spalten und fremde Korrekturen treffen nie das falsche Feld', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  await host.goto(`${base}/#/`);
+  await host.click('.mode-card[data-mode="kniffel"]');
+  await host.fill('#create-name', 'Gastgeber');
+  await host.check('#create-host-paper');
+  await host.click('#btn-create');
+  await host.waitForSelector('td.val.pick.manual');
+  const code = codeFromUrl(host);
+  const api = async (path, data, token) => {
+    const res = await host.request.post(`${base}/api/games/${code}/${path}`, { data, headers: token ? { 'X-Player-Token': token } : {} });
+    assert.equal(res.status(), 200);
+    return res.json();
+  };
+  const bea = await api('join', { name: 'Bea' });
+  const cem = await api('join', { name: 'Cem' });
+  const dora = await api('join', { name: 'Dora' });
+  const cell = (player, cat) => `td.val.pick.manual[data-player="${player}"][data-cat="${cat}"]`;
+  await host.waitForSelector(cell(3, 'fullHouse'));
+
+  // Eintrag für Cem scheitert; Bea geht, dadurch rückt Dora an Cems alte Stelle.
+  await host.route('**/action', (route) => route.abort(), { times: 1 });
+  await host.click(cell(2, 'fullHouse'));
+  await host.click('#entry-modal .chip[data-value="25"]');
+  await host.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  await api('action', { type: 'leave' }, bea.playerToken);
+  await host.waitForSelector(cell(3, 'fullHouse'), { state: 'detached' });
+  await host.click('#entry-modal .chip[data-value="25"]');
+  await host.locator('#entry-modal').waitFor({ state: 'detached' });
+  await expectSheet(host, 'Gastgeber', { 'Cem/Full House': 25, 'Dora/Full House': '' });
+
+  // Cem trägt selbst ein, während der Dialog des Gastgebers noch offen ist: der neuere Wert bleibt.
+  await host.route('**/action', (route) => route.abort(), { times: 1 });
+  await host.click(cell(1, 'smallStraight'));
+  await host.click('#entry-modal .chip[data-value="30"]');
+  await host.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  await api('action', { type: 'enter', category: 'smallStraight', value: 0 }, cem.playerToken);
+  await host.getByText('wurde inzwischen geändert: 0 Punkte').waitFor();
+  assert.equal(await host.locator('#entry-modal').count(), 0);
+
+  // Ebenso, wenn der Gastgeber Cems Korrektur beim erneuten Senden noch gar nicht gesehen hat.
+  const enterOnes = (value) => api('action', { type: 'enter', category: 'ones', value, overwrite: true }, cem.playerToken);
+  await enterOnes(1);
+  await host.click('td.val.own-edit[data-player="1"][data-cat="ones"][data-current="1"]');
+  await host.route('**/state?**', (route) => route.abort());
+  await host.route('**/action', async (route) => { await route.fetch(); await route.abort(); }, { times: 1 });
+  await host.click('#entry-modal .chip[data-value="2"]');
+  await host.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  await enterOnes(3);
+  await host.click('#entry-modal .chip[data-value="2"]');
+  await host.locator('#entry-error', { hasText: 'inzwischen geändert' }).waitFor();
+  await host.unroute('**/state?**');
+  await host.getByText('wurde inzwischen geändert: 3 Punkte').waitFor();
+  await expectSheet(host, 'Gastgeber', { 'Cem/Einser': 3 });
+
+  // Verlässt die gemeinte Person das Spiel, schließt der Dialog.
+  await host.click(cell(1, 'largeStraight'));
+  await api('action', { type: 'leave' }, cem.playerToken);
+  await host.getByText('Cem ist nicht mehr im Spiel.').waitFor();
+  assert.equal(await host.locator('#entry-modal').count(), 0);
+
+  // Dora korrigiert, bevor die Antwort beim Gastgeber ankommt: Der Dialog schließt, Doras Wert bleibt.
+  await host.route('**/action', async (route) => {
+    const response = await route.fetch();
+    await api('action', { type: 'enter', category: 'chance', value: 22, overwrite: true }, dora.playerToken);
+    await expectSheet(host, 'Gastgeber', { 'Dora/Chance': 22 });
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await host.click(cell(1, 'chance'));
+  await host.fill('#entry-value', '20');
+  await host.click('#entry-submit');
+  await host.locator('#entry-modal').waitFor({ state: 'detached' });
+  await expectSheet(host, 'Gastgeber', { 'Dora/Chance': 22 });
+});

@@ -29,6 +29,8 @@ Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
 
 Live-Updates verwenden leichtgewichtiges Polling. Hat sich seit der letzten Version nichts geändert, antwortet die API mit `204`; WebSockets sind dafür nicht nötig.
 
+Reißt die Verbindung ab, zeigt der Block **Keine Verbindung** statt **Live**. Ein Eintrag bleibt im Dialog, bis der Server ihn bestätigt hat, und ein wiederholter Beitritt bekommt denselben Platz.
+
 ## Lokal starten
 
 Voraussetzung: Node.js mit npm.
