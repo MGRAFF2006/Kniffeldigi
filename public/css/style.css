@@ -878,6 +878,12 @@ td.val.own-edit { cursor: pointer; position: relative; }
   animation: pop 0.15s ease;
 }
 
+.qr-dialog { max-width: 360px; color: var(--line); text-align: center; }
+.qr-dialog::backdrop { background: rgba(27, 28, 32, 0.45); }
+.qr-dialog .sheet-head { text-align: left; }
+.qr-image svg { display: block; width: 100%; height: auto; }
+.qr-code { margin: 0 0 0.6rem; }
+
 @keyframes pop {
   from { transform: scale(0.94); opacity: 0; }
   to { transform: scale(1); opacity: 1; }
@@ -1206,6 +1212,13 @@ table.history {
 
 .spin { display: inline-block; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { rotate: 360deg; } }
+
+.resume { margin: var(--baseline) 0 0; }
+
+/* In der installierten App ist der Installationshinweis überflüssig. */
+@media (display-mode: standalone) {
+  .install-help { display: none; }
+}
 
 /* ===== Responsive ===== */
 

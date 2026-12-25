@@ -48,6 +48,7 @@ function bindRadioGroup(selector, onSelect) {
 
 function shareButtonsHTML(centered = false) {
   return `<div class="btn-row${centered ? ' center' : ''}">
+    <button class="btn small" id="btn-qr">QR-Code zeigen</button>
     <button class="btn ghost small" id="btn-copycode">Code kopieren</button>
     <button class="btn ghost small" id="btn-copylink">Einladungslink kopieren</button>
     <button class="btn ghost small" id="btn-copywatch">Zuschauer-Link kopieren</button>
@@ -116,6 +117,23 @@ function renderNav() {
 
 const GAME_CODE = /^[A-Z0-9]{5}$/;
 
+// Eine installierte App öffnet immer das Startblatt. Der Link dort führt zurück in die laufende Runde.
+const LAST_GAME_KEY = 'wb_last_game';
+
+function rememberGame(code) {
+  try { localStorage.setItem(LAST_GAME_KEY, code); } catch { /* voller Speicher: nur der Link fehlt */ }
+}
+
+function forgetGame(code) {
+  if (localStorage.getItem(LAST_GAME_KEY) === code) localStorage.removeItem(LAST_GAME_KEY);
+}
+
+function resumeHTML() {
+  const code = localStorage.getItem(LAST_GAME_KEY);
+  if (!code || !playerTokenFor(code)) return '';
+  return `<p class="resume"><a class="btn red" href="#/game/${esc(code)}">Zurück zum Spiel ${esc(code)}</a></p>`;
+}
+
 // inviteCode: Code aus einem Einladungslink, der auf diesem Gerät noch keinen Platz hat.
 function viewLanding(inviteCode = null) {
   const navigation = navigationGeneration;
@@ -130,6 +148,7 @@ function viewLanding(inviteCode = null) {
       <p class="form-number">BLOCK 01 · DIGITALER SPIELBOGEN</p>
       <h1>Kniffel <span>/</span> Yatzy</h1>
       <p class="tagline">Echte Würfel. Ein gemeinsamer Block. Jeder trägt die eigene Wertung ein.</p>
+      ${inviteCode === null ? resumeHTML() : ''}
     </section>
 
     <div class="landing-grid">
@@ -377,10 +396,12 @@ async function viewGame(code, spectator) {
     }
     game.code = data.code;
     game.version = data.version;
+    if (!spectator) rememberGame(game.code);
     renderGame(data.state);
     poller = setInterval(pollGame, 1500);
   } catch (err) {
     if (!isCurrentGame(game)) return;
+    if (err.status === 404) forgetGame(code);
     showGameError(err.message);
   }
 }
@@ -388,6 +409,7 @@ async function viewGame(code, spectator) {
 function showGameError(message) {
   stopPolling();
   closeEntryModal();
+  closeInviteQr();
   app.innerHTML = `
     <section class="sheet auth-wrap"><div class="sheet-head"><h2>Hoppla</h2></div>
     <div class="sheet-body"><p>${esc(message)}</p>
@@ -426,8 +448,10 @@ async function pollGame() {
     }
   } catch (err) {
     if (!isCurrentGame(game)) return;
-    if (err.status === 404) showGameError(err.message);
-    else setOffline(game, request, true);
+    if (err.status === 404) {
+      forgetGame(game.code);
+      showGameError(err.message);
+    } else setOffline(game, request, true);
   }
 }
 
@@ -817,6 +841,7 @@ function renderGame(state) {
     });
   };
   const base = `${location.origin}${location.pathname}`;
+  document.getElementById('btn-qr')?.addEventListener('click', () => showInviteQr(game, `${base}#/game/${code}`));
   copyBtn('btn-copycode', code, 'Spielcode kopiert!');
   copyBtn('btn-copylink', `${base}#/game/${code}`, 'Einladungslink kopiert!');
   copyBtn('btn-copywatch', `${base}#/watch/${code}`, 'Zuschauer-Link kopiert!');
@@ -888,6 +913,41 @@ function renderGame(state) {
 
   if (openEntry) openEntry.gameRendered(state);
   reportSavedBonus(game);
+}
+
+// ===== Einladung per QR-Code =====
+
+function closeInviteQr() {
+  document.getElementById('qr-dialog')?.remove();
+}
+
+// Der Dialog liegt außerhalb von #app, damit Updates der Spielansicht ihn nicht schließen.
+async function showInviteQr(game, link) {
+  let qr;
+  try {
+    const { default: qrcode } = await import('./vendor/qrcode.js');
+    qr = qrcode(0, 'M');
+    qr.addData(link);
+    qr.make();
+  } catch {
+    if (isCurrentGame(game)) toast('QR-Code konnte nicht geladen werden. Der Einladungslink geht auch.', true);
+    return;
+  }
+  if (!isCurrentGame(game)) return;
+  closeInviteQr();
+  const dialog = document.createElement('dialog');
+  dialog.id = 'qr-dialog';
+  dialog.className = 'modal qr-dialog';
+  dialog.setAttribute('aria-labelledby', 'qr-title');
+  dialog.innerHTML = `
+    <div class="sheet-head"><h2 id="qr-title">Mitspielen</h2><span class="sub">Mit der Kamera scannen</span></div>
+    <div class="qr-image" role="img" aria-label="QR-Code mit dem Einladungslink">${qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true })}</div>
+    <p class="qr-code">Code <strong class="hand-code">${esc(game.code)}</strong></p>
+    <form method="dialog" class="btn-row center"><button class="btn">Schließen</button></form>`;
+  dialog.addEventListener('close', () => dialog.remove());
+  dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+  document.body.appendChild(dialog);
+  dialog.showModal();
 }
 
 // ===== Analogmodus: Eingabe-Dialog =====
@@ -1251,6 +1311,13 @@ async function viewSettings() {
             <p class="scribble">So sieht deine Handschrift aus ✎</p>
           </div>
         </section>
+        <section class="sheet install-help">
+          <div class="sheet-head"><h2>Als App</h2><span class="sub">Ohne App-Store</span></div>
+          <div class="sheet-body">
+            <p class="tight"><strong>Android (Chrome):</strong> Menü ⋮ → „Zum Startbildschirm hinzufügen“.</p>
+            <p class="tight"><strong>iPhone (Safari):</strong> Teilen → „Zum Home-Bildschirm“. Die App dort hat einen eigenen Speicher: Melde dich darin neu an und tritt Spielen direkt in der App per Code bei.</p>
+          </div>
+        </section>
       </div>
     </div>
     <div id="history-area"></div>
@@ -1370,6 +1437,7 @@ async function viewSettings() {
 function route() {
   stopPolling();
   closeEntryModal();
+  closeInviteQr();
   const hash = currentHash();
   routedHash = hash;
   const gameMatch = hash.match(/^#\/(game|watch)\/(.*)$/);

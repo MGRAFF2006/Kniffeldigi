@@ -12,6 +12,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import jsQR from 'jsqr';
 import { chromium } from 'playwright';
 
 // Polling läuft alle 1,5 s; ein Update beim anderen Spieler braucht also höchstens
@@ -297,6 +298,58 @@ test('analoger Kniffel-Abend: zwei Spieler, Korrektur, Zuschauer, Spielwechsel',
   await expectSheet(melanie, 'Erstes Spiel aktuell', { 'Peter/Fünfer': 15, 'Peter/Endsumme': 36 });
 
   assert.deepEqual(browserErrors, [], `Browserfehler:\n${browserErrors.join('\n')}`);
+});
+
+test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel', { timeout: 60_000 }, async () => {
+  const errorsBefore = browserErrors.length;
+  const host = await newPlayer('QR-Gastgeber', PHONE);
+  const code = await createGame(host, 'Gastgeber');
+  await host.click('#btn-qr');
+  await host.waitForSelector('#qr-dialog[open] svg');
+
+  // Den angezeigten Code so lesen, wie eine Kamera ihn sieht: aus den Pixeln des Bildschirms.
+  const screenshot = (await host.locator('.qr-image').screenshot()).toString('base64');
+  const image = await host.evaluate(async (png) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    return { data: [...context.getImageData(0, 0, bitmap.width, bitmap.height).data], width: bitmap.width, height: bitmap.height };
+  }, screenshot);
+  const scanned = jsQR(Uint8ClampedArray.from(image.data), image.width, image.height)?.data;
+  assert.equal(scanned, `${base}/#/game/${code}`);
+
+  // Der Beitritt des Gasts aktualisiert den Block dahinter; der Dialog bleibt offen für den Nächsten.
+  const guest = await newPlayer('QR-Gast', PHONE);
+  await guest.goto(scanned);
+  await guest.fill('#join-name', 'Cem');
+  await guest.click('#btn-join');
+  await guest.waitForSelector('td.val.pick.manual');
+  await expectSheet(host, 'Gastgeber sieht den Gast', { 'Cem/Endsumme': '0' });
+  assert.ok(await host.locator('#qr-dialog').isVisible());
+  await host.keyboard.press('Escape');
+  await host.waitForSelector('#qr-dialog', { state: 'detached' });
+  await host.click('#btn-qr');
+  await host.waitForSelector('#qr-dialog[open]');
+  await host.goBack();
+  await host.waitForSelector('#qr-dialog', { state: 'detached' });
+
+  // Neustart der App: Das Startblatt führt zurück auf den eigenen Bogen.
+  await guest.goto('about:blank');
+  await guest.goto(`${base}/`);
+  await guest.click(`text=Zurück zum Spiel ${code}`);
+  await guest.waitForSelector('td.val.pick.manual');
+  assert.equal(codeFromUrl(guest), code);
+
+  // Chromium selbst prüft Manifest und Icons.
+  const cdp = await guest.context().newCDPSession(guest);
+  const { installabilityErrors } = await cdp.send('Page.getInstallabilityErrors');
+  const { errors, data } = await cdp.send('Page.getAppManifest');
+  assert.deepEqual(errors, []);
+  assert.equal(JSON.parse(data).display, 'standalone');
+  // Playwright-Kontexte sind wie Inkognito-Fenster; das ist der einzige erlaubte Hinderungsgrund.
+  assert.deepEqual(installabilityErrors.map((e) => e.errorId).filter((id) => id !== 'in-incognito'), []);
+  assert.deepEqual(browserErrors.slice(errorsBefore), []);
 });
 
 test('Einladung am Handy: beitreten, Code korrigieren, Zuschauer-Link', { timeout: 90_000 }, async () => {
