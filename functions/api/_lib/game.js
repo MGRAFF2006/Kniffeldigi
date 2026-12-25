@@ -15,6 +15,9 @@ import { RequestError, normalizeCode, randomDie, randomGameCode, randomToken } f
 
 export const MAX_PLAYERS = 8;
 export const MAX_ROLLS = 3;
+// Jeder Snapshot enthält alle Bögen, und D1 speichert höchstens 2 MB pro Zeile. Ein volles
+// Yatzy-Spiel zu acht braucht 121 Einträge; der Rest ist Reserve für Korrekturen.
+const MAX_SNAPSHOTS = 200;
 
 export function newGameState(mode, entry = 'manual', options = {}) {
   const manual = entry === 'manual';
@@ -142,6 +145,8 @@ function pushLog(state, text) {
     text,
     snap: captureSnapshot(state),
   });
+  // Ältere Einträge bleiben lesbar, lassen sich aber nicht mehr wiederherstellen.
+  for (const entry of state.log.slice(0, -MAX_SNAPSHOTS)) delete entry.snap;
 }
 
 function requirePlayer(state, token) {
@@ -290,7 +295,9 @@ function applyGameAction(state, token, action) {
         throw new GameError('Seit diesem Eintrag hat sich die Spielerliste geändert – er kann nicht wiederhergestellt werden.');
       }
       applySnapshot(state, entry.snap);
-      pushLog(state, `${state.players[actor].name} stellt den Spielstand von „${entry.text}“ wieder her.`);
+      // Gekürzt: Sonst zitiert jede Wiederherstellung die vorige, und das Protokoll wächst quadratisch.
+      const label = entry.text.length > 100 ? `${entry.text.slice(0, 100)}…` : entry.text;
+      pushLog(state, `${state.players[actor].name} stellt den Spielstand von „${label}“ wieder her.`);
       if (state.entry === 'manual') maybeFinishManual(state);
       return;
     }
