@@ -12,7 +12,7 @@ Vanilla JavaScript im Browser, ein **Cloudflare Worker** für die API und **D1**
 
 ## Eine Runde spielen
 
-1. Spiel erstellen und **Kniffel** oder **Yatzy** auswählen.
+1. Spiel erstellen und **Kniffel**, **Yatzy** oder den **Punkteblock** auswählen.
 2. Den QR-Code zeigen oder den fünfstelligen Spielcode oder Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
 3. Mit echten Würfeln spielen und die Punkte auf dem eigenen Bogen eintragen.
 
@@ -22,6 +22,7 @@ Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
 
 - **Gemeinsam spielen:** Jeder führt seinen eigenen Bogen; ausgefüllte Felder und Spielstände werden laufend aktualisiert.
 - **Richtig rechnen:** Serverseitige Wertungsprüfung, automatische Summen, Bonuspunkte und Abschluss, sobald alle Bögen voll sind.
+- **Punkteblock für andere Spiele:** Punkte je Runde für Karten- und Brettspiele, auch negativ, bis zu 40 Runden. Die höchste oder niedrigste Summe gewinnt; der Host beendet das Spiel.
 - **Einträge korrigieren:** Punkte ändern oder zurücknehmen, auch nach Spielende. Rangliste und protokollierte Ergebnisse werden neu berechnet.
 - **Digital würfeln:** Drei Würfe pro Zug, Würfel festhalten, Krypto-Zufall und Kniffel-Jokerregel.
 - **Konten und Historie:** Siege, Bestwerte und vergangene Ergebnisse für eingeloggte Spieler; Anzeigename, Passwort und Tintenfarbe sind einstellbar.

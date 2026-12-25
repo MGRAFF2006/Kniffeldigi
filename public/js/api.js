@@ -117,8 +117,8 @@ export const api = {
   changePassword: (oldPassword, newPassword) => call('POST', '/auth/password', { oldPassword, newPassword }),
   history: () => call('GET', '/history'),
 
-  createGame: (mode, name, entry, hostPaper = false) =>
-    call('POST', '/games', { mode, name, entry, hostPaper: !!hostPaper }),
+  createGame: (mode, name, entry, hostPaper = false, { title, lowWins } = {}) =>
+    call('POST', '/games', { mode, name, entry, hostPaper: !!hostPaper, title, lowWins }),
   joinGame: (code, name) => call('POST', `/games/${encodeURIComponent(code)}/join`, { name, joinId: joinIdFor(code) }),
   // Eine offene Spielansicht übergibt den Platz, mit dem sie geöffnet wurde.
   gameState: (code, since, token = playerTokenFor(code)) => {

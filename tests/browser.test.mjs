@@ -390,6 +390,54 @@ test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel',
   assert.deepEqual(browserErrors.slice(errorsBefore), []);
 });
 
+test('Punkteblock: Runden mit Minuspunkten, niedrigste Summe gewinnt, Ende und Korrektur', { timeout: 60_000 }, async () => {
+  const errorsBefore = browserErrors.length;
+  const host = await newPlayer('Punkte-Host', PHONE);
+  const points = async (page, round, value) => {
+    await page.click(`td.val.pick.manual[data-cat="${round}"], td.val.own-edit[data-cat="${round}"]`);
+    await page.fill('#entry-value', String(value));
+    await page.click('#entry-submit');
+    await page.waitForSelector(`td.val.own-edit[data-cat="${round}"][data-current="${value}"]`);
+  };
+  await host.goto(`${base}/#/`);
+  await host.click('.mode-card[data-mode="punkte"]');
+  assert.equal(await host.locator('#style-cards').isVisible(), false, 'keine Würfel-Auswahl');
+  await host.fill('#create-game-name', '<i>Rommé</i>');
+  await host.check('#create-low-wins');
+  await host.fill('#create-name', 'Ada');
+  await host.click('#btn-create');
+  await host.waitForSelector('td.val.pick.manual');
+  const code = codeFromUrl(host);
+  assert.match(await host.textContent('.game-top h1'), /^<i>Rommé<\/i>/, 'der Name wird als Text angezeigt');
+
+  const guest = await newPlayer('Punkte-Gast', PHONE);
+  await joinGame(guest, code, 'Bo');
+  // Ein leeres Feld ist kein Eintrag von 0 Punkten.
+  await guest.click('td.val.pick.manual[data-cat="r1"]');
+  await guest.click('#entry-submit');
+  await guest.getByText('Bitte eine ganze Zahl').waitFor();
+  await guest.click('#entry-cancel');
+  await points(guest, 'r1', 0);
+  await points(host, 'r1', -2);
+  await points(host, 'r2', 12);
+  await expectSheet(guest, 'Gast sieht beide Runden', {
+    'Ada/Runde 1': -2, 'Ada/Runde 2': 12, 'Ada/Gesamt': 10, 'Bo/Runde 1': 0, 'Bo/Runde 2': '', 'Bo/Runde 3': '',
+  });
+  assert.equal(await guest.locator('#btn-finish').count(), 0, 'nur der Host beendet');
+
+  let question = '';
+  host.on('dialog', (dialog) => { question = dialog.message(); dialog.accept(); });
+  await host.click('#btn-finish');
+  await host.getByText('Bo gewinnt!').waitFor();
+  assert.match(question, /Es fehlen noch Einträge bei: Bo\./);
+  assert.equal(await host.locator('td.val.pick').count(), 0, 'beendet: keine leeren Eingabefelder');
+
+  // Eine Korrektur nach dem Ende dreht nur die Rangliste.
+  await points(host, 'r2', 1);
+  await guest.getByText('Ada gewinnt!').waitFor();
+  assert.deepEqual(browserErrors.slice(errorsBefore), []);
+});
+
 test('Einladung am Handy: beitreten, Code korrigieren, Zuschauer-Link', { timeout: 90_000 }, async () => {
   const host = await newPlayer('Gastgeber', PHONE);
   await host.context().grantPermissions(['clipboard-write', 'clipboard-read'], { origin: base });

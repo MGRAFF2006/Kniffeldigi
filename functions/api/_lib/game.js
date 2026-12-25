@@ -6,6 +6,7 @@ import {
   allCategories,
   emptyScores,
   jokerApplies,
+  lastRound,
   scoreCategory,
   sheetComplete,
   totals,
@@ -27,6 +28,8 @@ export function newGameState(mode, entry = 'manual', options = {}) {
     entry: manual ? 'manual' : 'digital',
     // Optional: Host führt den Block wie Papier (für alle eintragen + Plätze hinzufügen).
     hostPaper: manual && options.hostPaper === true,
+    // Punkteblock: Name des gespielten Spiels und ob die niedrigste Summe gewinnt.
+    ...(MODES[mode].rounds && { title: options.title || '', lowWins: options.lowWins === true }),
     // Analogspiele laufen sofort – Mitspieler können jederzeit dazukommen.
     status: manual ? 'playing' : 'lobby', // lobby | playing | finished
     players: [], // { token, name, userId, scores, extraYahtzees }
@@ -129,7 +132,7 @@ function applySnapshot(state, snap) {
     // Nur mit denselben Spielern und vollen Bögen bleibt ein beendetes Spiel beendet. Sonst entscheiden
     // danach die Bögen (maybeFinishManual). Die Rangliste wird immer neu berechnet.
     const finished = snap.status === 'finished' && snap.players.length === state.players.length
-      && state.players.every((p) => sheetComplete(state.mode, p.scores));
+      && (MODES[state.mode].rounds || state.players.every((p) => sheetComplete(state.mode, p.scores)));
     state.status = finished ? 'finished' : 'playing';
     state.results = finished ? ranking(state) : null;
     state.finishedAt = finished ? snap.finishedAt : null;
@@ -274,6 +277,16 @@ function applyGameAction(state, token, action) {
       return;
     }
 
+    // --- Punkteblock: Die Zahl der Runden steht nicht fest, deshalb beendet der Host das Spiel ---
+    case 'finish': {
+      requireHost(state, token);
+      if (!MODES[state.mode].rounds) throw new GameError('Dieses Spiel endet, sobald alle Bögen voll sind.');
+      if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
+      if (!lastRound(state.players)) throw new GameError('Es ist noch keine Runde eingetragen.');
+      finishGame(state);
+      return;
+    }
+
     case 'addSeat': {
       requireHost(state, token);
       if (!state.hostPaper) throw new GameError('Mitspieler hinzufügen geht nur im Papierblock-Modus.');
@@ -308,6 +321,7 @@ function applyGameAction(state, token, action) {
       if (state.entry !== 'manual') throw new GameError('In diesem Spiel wird digital gewürfelt.');
       const index = resolveManualTarget(state, actor, action);
       const overwrite = action.overwrite === true;
+      const wasFinished = state.status === 'finished';
       if (overwrite) reopenManual(state);
       if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
       const cat = String(action.category);
@@ -330,7 +344,7 @@ function applyGameAction(state, token, action) {
           ? byHost
             ? `${state.players[actor].name} korrigiert für ${player.name} „${CAT_NAMES[state.mode][cat]}“ von ${previous} auf ${value} Punkte.`
             : `${player.name} korrigiert „${CAT_NAMES[state.mode][cat]}“ von ${previous} auf ${value} Punkte.`
-          : value === 0
+          : value === 0 && !MODES[state.mode].rounds
             ? byHost
               ? `${state.players[actor].name} streicht für ${player.name} „${CAT_NAMES[state.mode][cat]}“.`
               : `${player.name} streicht „${CAT_NAMES[state.mode][cat]}“.`
@@ -338,7 +352,9 @@ function applyGameAction(state, token, action) {
               ? `${state.players[actor].name} trägt für ${player.name} ${value} Punkte bei „${CAT_NAMES[state.mode][cat]}“ ein.`
               : `${player.name} trägt ${value} Punkte bei „${CAT_NAMES[state.mode][cat]}“ ein.`
       );
-      maybeFinishManual(state);
+      // Eine Korrektur nach dem Ende ändert beim Punkteblock nur die Rangliste.
+      if (wasFinished && MODES[state.mode].rounds) finishGame(state);
+      else maybeFinishManual(state);
       return;
     }
 
@@ -470,7 +486,7 @@ function advanceTurn(state, lastIndex) {
 function ranking(state) {
   const scored = state.players
     .map((p, i) => ({ index: i, name: p.name, userId: p.userId, total: totals(state.mode, p.scores, p.extraYahtzees).grandTotal }))
-    .sort((a, b) => b.total - a.total);
+    .sort((a, b) => (state.lowWins ? a.total - b.total : b.total - a.total));
   let place = 0;
   let lastTotal = null;
   return scored.map((entry, i) => {
@@ -496,7 +512,8 @@ export function publicState(state, requesterToken) {
   const you = requesterToken ? state.players.findIndex((p) => p.token === requesterToken) : -1;
   return {
     mode: state.mode,
-    modeName: MODES[state.mode].name,
+    modeName: state.title || MODES[state.mode].name,
+    lowWins: !!state.lowWins,
     entry: state.entry || 'digital',
     hostPaper: !!state.hostPaper,
     status: state.status,

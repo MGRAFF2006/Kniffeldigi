@@ -27,7 +27,7 @@ jobs:
       - name: Test rules
         run: node tests/rules.test.mjs
       - name: Test log snapshots
-        run: node --test tests/log-snapshots.test.mjs
+        run: node --test tests/log-snapshots.test.mjs tests/points.test.mjs
       - name: Test game persistence
         run: node tests/game.test.mjs
       - name: Test API
