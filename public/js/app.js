@@ -390,21 +390,23 @@ function stopPolling() {
   currentGame = null;
 }
 
-async function viewGame(code, spectator) {
+async function viewGame(code, spectator, { opened = true } = {}) {
   // Der Platz gehört zur Spielansicht: ein Beitritt in einem anderen Tab ersetzt den
   // gemeinsamen gespeicherten Token, darf aber nicht für diese Ansicht weiterspielen.
   const game = { code, version: 0, spectator, token: spectator ? null : playerTokenFor(code), requests: 0, answered: 0 };
   currentGame = game;
   // Schon beim Öffnen: Eine langsame Antwort darf kein später geöffnetes Spiel eines anderen Tabs ersetzen.
-  if (!spectator) rememberGame(code);
+  if (opened && !spectator) rememberGame(code);
   document.title = `Spiel ${code} – Würfelblock`;
   app.innerHTML = '<p class="muted loading"><span class="spin">🎲</span> Spiel wird geladen …</p>';
   try {
     const data = await api.gameState(code, undefined, game.token);
     if (!isCurrentGame(game)) return;
     if (forgetLostSeat(game, data.state)) {
-      // Wieder wie eine Einladung behandeln.
-      route();
+      // Ein anderer Tab hat schon einen neuen Platz: damit laden, ohne dass es als neu geöffnet zählt.
+      // Sonst wieder wie eine Einladung behandeln.
+      if (playerTokenFor(code)) viewGame(code, false, { opened: false });
+      else route();
       return;
     }
     game.code = data.code;
@@ -947,7 +949,11 @@ async function showInviteQr(code, link) {
     <div class="qr-image" id="qr-image"><p class="muted">QR-Code wird geladen …</p></div>
     <p class="qr-code">Code <strong class="hand-code">${esc(code)}</strong></p>
     <form method="dialog" class="btn-row center"><button class="btn">Schließen</button></form>`;
-  dialog.addEventListener('close', () => dialog.remove());
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    // Ein Update kann den Knopf ersetzt haben, zu dem der Browser den Fokus zurückgeben wollte.
+    if (document.activeElement === document.body) document.getElementById('btn-qr')?.focus({ preventScroll: true });
+  });
   dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
   document.body.appendChild(dialog);
   dialog.showModal();

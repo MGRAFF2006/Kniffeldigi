@@ -329,6 +329,7 @@ test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel',
   assert.ok(await host.locator('#qr-dialog').isVisible());
   await host.keyboard.press('Escape');
   await host.waitForSelector('#qr-dialog', { state: 'detached' });
+  await host.waitForFunction(() => document.activeElement?.id === 'btn-qr');
   await host.click('#btn-qr');
   await host.waitForSelector('#qr-dialog[open]');
   await host.goBack();
