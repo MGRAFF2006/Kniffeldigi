@@ -43,6 +43,8 @@ jobs:
           done
           curl --fail --silent http://127.0.0.1:8788/ >/dev/null
           node tests/api.test.mjs
+      - name: Test navigation
+        run: node --test tests/navigation.test.mjs
       - name: Get Playwright version
         id: playwright
         run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
