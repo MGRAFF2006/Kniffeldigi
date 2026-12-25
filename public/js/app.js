@@ -4,7 +4,7 @@ import {
   api, getSession, getStoredUser, lastSignInAt, playerTokenFor, removePlayerToken, setLastSignInAt, setPlayerToken, setSession,
   storedUserRecord,
 } from './api.js';
-import { LABELS, MODES, allCategories, jokerApplies, lastRound, manualScoreOptions, playersWithGaps, scoreCategory } from './rules.js';
+import { LABELS, MODES, allCategories, jokerApplies, lastRound, manualScoreOptions, missingEntries, scoreCategory } from './rules.js';
 
 const app = document.getElementById('app');
 const topnav = document.getElementById('topnav');
@@ -960,9 +960,10 @@ function renderGame(state) {
   const finishBtn = document.getElementById('btn-finish');
   if (finishBtn) {
     finishBtn.addEventListener('click', () => {
-      const gaps = playersWithGaps(state.players);
+      const missing = missingEntries(state.players);
+      const gaps = [...new Set(missing.map(({ name }) => name))];
       const warning = gaps.length ? `\n\nEs fehlen noch Einträge bei: ${gaps.join(', ')}. Leere Felder zählen 0 Punkte.` : '';
-      if (confirm(`Spiel jetzt beenden und die Rangliste zeigen?${warning}`)) doAction({ type: 'finish', missing: gaps });
+      if (confirm(`Spiel jetzt beenden und die Rangliste zeigen?${warning}`)) doAction({ type: 'finish', missing });
     });
   }
 

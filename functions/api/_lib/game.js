@@ -7,7 +7,7 @@ import {
   emptyScores,
   jokerApplies,
   lastRound,
-  playersWithGaps,
+  missingEntries,
   scoreCategory,
   sheetComplete,
   totals,
@@ -285,10 +285,13 @@ function applyGameAction(state, token, action) {
       if (!MODES[state.mode].rounds) throw new GameError('Dieses Spiel endet, sobald alle Bögen voll sind.');
       if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
       if (!lastRound(state.players)) throw new GameError('Es ist noch keine Runde eingetragen.');
-      // `missing` sind die Lücken, die der Host bestätigt hat. Inzwischen kann jemand ein Feld geleert haben.
+      // `missing` sind die leeren Felder, die der Host bestätigt hat. Inzwischen können andere leer sein.
       const confirmed = Array.isArray(action.missing) ? action.missing : [];
-      const missing = playersWithGaps(state.players).filter((name) => !confirmed.includes(name));
-      if (missing.length) throw new GameError(`Es fehlen noch Einträge bei: ${missing.join(', ')}.`);
+      const missing = missingEntries(state.players)
+        .filter(({ name, round }) => !confirmed.some((entry) => entry?.name === name && entry.round === round));
+      if (missing.length) {
+        throw new GameError(`Es fehlen noch Einträge bei: ${[...new Set(missing.map(({ name }) => name))].join(', ')}.`);
+      }
       finishGame(state);
       return;
     }
@@ -327,14 +330,15 @@ function applyGameAction(state, token, action) {
       if (state.entry !== 'manual') throw new GameError('In diesem Spiel wird digital gewürfelt.');
       const index = resolveManualTarget(state, actor, action);
       const overwrite = action.overwrite === true;
-      // Ein beendeter Punkteblock bleibt bei einer Korrektur beendet; nur die Rangliste ändert sich.
-      const rankingOnly = overwrite && !!MODES[state.mode].rounds && state.status === 'finished';
-      if (overwrite && !rankingOnly) reopenManual(state);
-      if (state.status !== 'playing' && !rankingOnly) throw new GameError('Das Spiel läuft gerade nicht.');
       const cat = String(action.category);
       if (!allCategories(state.mode).includes(cat)) throw new GameError('Unbekanntes Feld.');
       const player = state.players[index];
       const previous = player.scores[cat];
+      // Ein beendeter Punkteblock bleibt beendet: Vorhandene Einträge lassen sich korrigieren, neue nicht ergänzen.
+      const { rounds } = MODES[state.mode];
+      const rankingOnly = !!rounds && overwrite && state.status === 'finished' && previous !== null;
+      if (overwrite && !rounds) reopenManual(state);
+      if (state.status !== 'playing' && !rankingOnly) throw new GameError('Das Spiel läuft gerade nicht.');
       if (previous !== null && !overwrite) throw new GameError('Dieses Feld ist schon ausgefüllt.');
       requireUnchanged(previous, action);
       const { value } = action;
@@ -352,7 +356,7 @@ function applyGameAction(state, token, action) {
           ? byHost
             ? `${state.players[actor].name} korrigiert für ${player.name} „${CAT_NAMES[state.mode][cat]}“ von ${previous} auf ${value} Punkte.`
             : `${player.name} korrigiert „${CAT_NAMES[state.mode][cat]}“ von ${previous} auf ${value} Punkte.`
-          : value === 0 && !MODES[state.mode].rounds
+          : value === 0 && !rounds
             ? byHost
               ? `${state.players[actor].name} streicht für ${player.name} „${CAT_NAMES[state.mode][cat]}“.`
               : `${player.name} streicht „${CAT_NAMES[state.mode][cat]}“.`

@@ -67,7 +67,7 @@ test('Lücken muss der Host bestätigt haben; leere Werte sind keine 0', () => {
   act(host, enter('r1', 5));
   for (const value of [null, '', false, '7']) assert.throws(() => act(guest, enter('r1', value)), /nicht möglich/);
   assert.throws(() => act(host, { type: 'finish', missing: [] }), /fehlen noch Einträge bei: Bo/);
-  act(host, { type: 'finish', missing: ['Bo'] });
+  act(host, { type: 'finish', missing: [{ name: 'Bo', round: 'r1' }] });
   assert.deepEqual(places(state), [['Ada', 5, 1], ['Bo', 0, 2]]);
 });
 
@@ -85,6 +85,32 @@ test('Wiederherstellen öffnet ein zu früh beendetes Spiel und führt auch zur�
   act(host, { type: 'revertLog', logId: finished });
   assert.equal(state.status, 'finished');
   assert.deepEqual(places(state), [['Ada', 5, 1], ['Bo', 7, 2]]);
+});
+
+test('die Bestätigung gilt nur für die Lücken, die der Host gesehen hat', () => {
+  const { state, host, guest, act } = setup({ lowWins: true });
+  act(host, enter('r1', 5));
+  act(guest, enter('r1', 12));
+  act(host, enter('r2', 5));
+  const finish = { type: 'finish', missing: [{ name: 'Bo', round: 'r2' }] };
+  act(guest, { type: 'clear', category: 'r1' });
+  assert.throws(() => act(host, finish), /fehlen noch Einträge bei: Bo\./);
+  act(guest, { type: 'leave' });
+  const replacement = addPlayer(state, 'Bo', null).token;
+  assert.throws(() => act(host, finish), /fehlen noch Einträge bei: Bo\./);
+  act(replacement, enter('r1', 12));
+  act(host, finish);
+  assert.deepEqual(places(state), [['Ada', 10, 1], ['Bo', 12, 2]]);
+});
+
+test('nach dem Ende lässt sich keine neue Runde ergänzen, auch nicht als Korrektur', () => {
+  const { state, host, guest, act } = setup();
+  act(host, enter('r1', 5));
+  act(guest, enter('r1', 2));
+  act(host, { type: 'finish' });
+  const before = JSON.stringify(state);
+  assert.throws(() => act(guest, enter('r2', 9, { overwrite: true, previous: null })), /läuft gerade nicht/);
+  assert.equal(JSON.stringify(state), before);
 });
 
 test('Name und Wertungsrichtung gelten nur für den Punkteblock', () => {
