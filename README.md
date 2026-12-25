@@ -13,7 +13,7 @@ Vanilla JavaScript im Browser, ein **Cloudflare Worker** für die API und **D1**
 ## Eine Runde spielen
 
 1. Spiel erstellen und **Kniffel** oder **Yatzy** auswählen.
-2. Den fünfstelligen Spielcode oder den Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
+2. Den QR-Code zeigen oder den fünfstelligen Spielcode oder Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
 3. Mit echten Würfeln spielen und die Punkte auf dem eigenen Bogen eintragen.
 
 Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
@@ -25,6 +25,7 @@ Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
 - **Einträge korrigieren:** Punkte ändern oder zurücknehmen, auch nach Spielende. Rangliste und protokollierte Ergebnisse werden neu berechnet.
 - **Digital würfeln:** Drei Würfe pro Zug, Würfel festhalten, Krypto-Zufall und Kniffel-Jokerregel.
 - **Konten und Historie:** Siege, Bestwerte und vergangene Ergebnisse für eingeloggte Spieler; Anzeigename, Passwort und Tintenfarbe sind einstellbar.
+- **Als App auf dem Startbildschirm:** Android installiert den Block über das Chrome-Menü, das iPhone über *Teilen → Zu Home-Bildschirm hinzufügen*. Das Startblatt führt zurück in die letzte Runde. Zum Spielen braucht auch die App eine Verbindung.
 - **Papier statt Dashboard:** Ein klassischer Wertungsblock mit handschriftlichen Namen und klar getrennten Spielerspalten.
 
 Live-Updates verwenden leichtgewichtiges Polling. Hat sich seit der letzten Version nichts geändert, antwortet die API mit `204`; WebSockets sind dafür nicht nötig.
@@ -86,6 +87,7 @@ Die Handler unter `functions/api/` bleiben mit Pages Functions kompatibel. Bei e
 | :--- | :--- |
 | `public/` | Statisches Frontend mit Hash-Routing |
 | `public/js/rules.js` | Gemeinsame Wertungs- und Validierungslogik für Client und Server |
+| `public/js/vendor/qrcode.js` | [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) 2.0.4 (MIT), unveränderte Kopie von `dist/qrcode.mjs` |
 | `functions/api/_lib/rules.js` | Re-Export der gemeinsamen Regeln für die API |
 | `functions/api/_lib/game.js` | Spielzustand, Züge und Persistenz |
 | `functions/api/_lib/schema.js` | D1-Schema und Bootstrap beim ersten Request |

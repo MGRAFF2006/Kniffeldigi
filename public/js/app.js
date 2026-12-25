@@ -48,6 +48,7 @@ function bindRadioGroup(selector, onSelect) {
 
 function shareButtonsHTML(centered = false) {
   return `<div class="btn-row${centered ? ' center' : ''}">
+    <button class="btn small" id="btn-qr">QR-Code zeigen</button>
     <button class="btn ghost small" id="btn-copycode">Code kopieren</button>
     <button class="btn ghost small" id="btn-copylink">Einladungslink kopieren</button>
     <button class="btn ghost small" id="btn-copywatch">Zuschauer-Link kopieren</button>
@@ -116,6 +117,35 @@ function renderNav() {
 
 const GAME_CODE = /^[A-Z0-9]{5}$/;
 
+// Eine installierte App öffnet immer das Startblatt. Der Link dort führt zurück in die laufende Runde.
+const LAST_GAME_KEY = 'wb_last_game';
+
+function rememberGame(code) {
+  try { localStorage.setItem(LAST_GAME_KEY, code); } catch { /* voller Speicher: nur der Link fehlt */ }
+}
+
+function forgetGame(code) {
+  if (localStorage.getItem(LAST_GAME_KEY) === code) localStorage.removeItem(LAST_GAME_KEY);
+}
+
+function resumeHTML() {
+  const code = localStorage.getItem(LAST_GAME_KEY);
+  if (!code || !playerTokenFor(code)) return '';
+  return `<p class="resume"><a class="btn red" href="#/game/${esc(code)}">Zurück zum Spiel ${esc(code)}</a></p>`;
+}
+
+function renderResume() {
+  const el = document.getElementById('resume');
+  if (el) el.innerHTML = resumeHTML();
+}
+
+// Der Server kennt den gespeicherten Platz nicht mehr. Hat ein anderer Tab inzwischen einen neuen, bleibt der.
+function forgetLostSeat(game, state) {
+  if (!game.token || state.you !== null) return false;
+  if (playerTokenFor(game.code) === game.token) removePlayerToken(game.code);
+  return true;
+}
+
 // inviteCode: Code aus einem Einladungslink, der auf diesem Gerät noch keinen Platz hat.
 function viewLanding(inviteCode = null) {
   const navigation = navigationGeneration;
@@ -130,6 +160,7 @@ function viewLanding(inviteCode = null) {
       <p class="form-number">BLOCK 01 · DIGITALER SPIELBOGEN</p>
       <h1>Kniffel <span>/</span> Yatzy</h1>
       <p class="tagline">Echte Würfel. Ein gemeinsamer Block. Jeder trägt die eigene Wertung ein.</p>
+      ${inviteCode === null ? `<div id="resume">${resumeHTML()}</div>` : ''}
     </section>
 
     <div class="landing-grid">
@@ -359,20 +390,23 @@ function stopPolling() {
   currentGame = null;
 }
 
-async function viewGame(code, spectator) {
+async function viewGame(code, spectator, { opened = true } = {}) {
   // Der Platz gehört zur Spielansicht: ein Beitritt in einem anderen Tab ersetzt den
   // gemeinsamen gespeicherten Token, darf aber nicht für diese Ansicht weiterspielen.
   const game = { code, version: 0, spectator, token: spectator ? null : playerTokenFor(code), requests: 0, answered: 0 };
   currentGame = game;
+  // Schon beim Öffnen: Eine langsame Antwort darf kein später geöffnetes Spiel eines anderen Tabs ersetzen.
+  if (opened && !spectator) rememberGame(code);
   document.title = `Spiel ${code} – Würfelblock`;
   app.innerHTML = '<p class="muted loading"><span class="spin">🎲</span> Spiel wird geladen …</p>';
   try {
     const data = await api.gameState(code, undefined, game.token);
     if (!isCurrentGame(game)) return;
-    if (!spectator && data.state.you === null) {
-      // Der gespeicherte Platz existiert nicht mehr: wieder wie eine Einladung behandeln.
-      if (playerTokenFor(code) === game.token) removePlayerToken(code);
-      route();
+    if (forgetLostSeat(game, data.state)) {
+      // Ein anderer Tab hat schon einen neuen Platz: damit laden, ohne dass es als neu geöffnet zählt.
+      // Sonst wieder wie eine Einladung behandeln.
+      if (playerTokenFor(code)) viewGame(code, false, { opened: false });
+      else route();
       return;
     }
     game.code = data.code;
@@ -381,6 +415,7 @@ async function viewGame(code, spectator) {
     poller = setInterval(pollGame, 1500);
   } catch (err) {
     if (!isCurrentGame(game)) return;
+    if (err.status === 404) forgetGame(code);
     showGameError(err.message);
   }
 }
@@ -388,6 +423,7 @@ async function viewGame(code, spectator) {
 function showGameError(message) {
   stopPolling();
   closeEntryModal();
+  closeInviteQr();
   app.innerHTML = `
     <section class="sheet auth-wrap"><div class="sheet-head"><h2>Hoppla</h2></div>
     <div class="sheet-body"><p>${esc(message)}</p>
@@ -422,12 +458,15 @@ async function pollGame() {
     setOffline(game, request, false);
     if (data && data.version > game.version) {
       game.version = data.version;
+      forgetLostSeat(game, data.state);
       renderGame(data.state);
     }
   } catch (err) {
     if (!isCurrentGame(game)) return;
-    if (err.status === 404) showGameError(err.message);
-    else setOffline(game, request, true);
+    if (err.status === 404) {
+      forgetGame(game.code);
+      showGameError(err.message);
+    } else setOffline(game, request, true);
   }
 }
 
@@ -817,6 +856,7 @@ function renderGame(state) {
     });
   };
   const base = `${location.origin}${location.pathname}`;
+  document.getElementById('btn-qr')?.addEventListener('click', () => showInviteQr(code, `${base}#/game/${code}`));
   copyBtn('btn-copycode', code, 'Spielcode kopiert!');
   copyBtn('btn-copylink', `${base}#/game/${code}`, 'Einladungslink kopiert!');
   copyBtn('btn-copywatch', `${base}#/watch/${code}`, 'Zuschauer-Link kopiert!');
@@ -888,6 +928,47 @@ function renderGame(state) {
 
   if (openEntry) openEntry.gameRendered(state);
   reportSavedBonus(game);
+}
+
+// ===== Einladung per QR-Code =====
+
+function closeInviteQr() {
+  document.getElementById('qr-dialog')?.remove();
+}
+
+// Der Dialog liegt außerhalb von #app, damit Updates der Spielansicht ihn nicht schließen.
+// Er öffnet sofort; der Generator lädt nach und schreibt nur in diesen einen Dialog.
+async function showInviteQr(code, link) {
+  closeInviteQr();
+  const dialog = document.createElement('dialog');
+  dialog.id = 'qr-dialog';
+  dialog.className = 'modal qr-dialog';
+  dialog.setAttribute('aria-labelledby', 'qr-title');
+  dialog.innerHTML = `
+    <div class="sheet-head"><h2 id="qr-title">Mitspielen</h2><span class="sub">Mit der Kamera scannen</span></div>
+    <div class="qr-image" id="qr-image"><p class="muted">QR-Code wird geladen …</p></div>
+    <p class="qr-code">Code <strong class="hand-code">${esc(code)}</strong></p>
+    <form method="dialog" class="btn-row center"><button class="btn">Schließen</button></form>`;
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    // Ein Update kann den Knopf ersetzt haben, zu dem der Browser den Fokus zurückgeben wollte.
+    if (document.activeElement === document.body) document.getElementById('btn-qr')?.focus({ preventScroll: true });
+  });
+  dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  const image = dialog.querySelector('#qr-image');
+  try {
+    const { default: qrcode } = await import('./vendor/qrcode.js');
+    const qr = qrcode(0, 'M');
+    qr.addData(link);
+    qr.make();
+    image.innerHTML = qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+    image.setAttribute('role', 'img');
+    image.setAttribute('aria-label', 'QR-Code mit dem Einladungslink');
+  } catch {
+    image.innerHTML = '<p class="error-text" role="alert">QR-Code konnte nicht geladen werden. Der Spielcode geht auch.</p>';
+  }
 }
 
 // ===== Analogmodus: Eingabe-Dialog =====
@@ -1251,6 +1332,13 @@ async function viewSettings() {
             <p class="scribble">So sieht deine Handschrift aus ✎</p>
           </div>
         </section>
+        <section class="sheet install-help">
+          <div class="sheet-head"><h2>Als App</h2><span class="sub">Ohne App-Store</span></div>
+          <div class="sheet-body">
+            <p class="tight"><strong>Android (Chrome):</strong> Menü ⋮ → „Installieren und Verknüpfung erstellen“ → „Installieren“.</p>
+            <p class="tight"><strong>iPhone (Safari):</strong> Teilen → „Zu Home-Bildschirm hinzufügen“, dabei „Als Web-App öffnen“ aktivieren. Die App teilt ihren Speicher nicht mit Safari: Spiele eine laufende Runde in Safari zu Ende und tritt der nächsten in der App per Code bei. Auch anmelden musst du dich dort neu.</p>
+          </div>
+        </section>
       </div>
     </div>
     <div id="history-area"></div>
@@ -1370,6 +1458,7 @@ async function viewSettings() {
 function route() {
   stopPolling();
   closeEntryModal();
+  closeInviteQr();
   const hash = currentHash();
   routedHash = hash;
   const gameMatch = hash.match(/^#\/(game|watch)\/(.*)$/);
@@ -1419,4 +1508,5 @@ window.addEventListener('hashchange', route);
 // Einstellungsformular einer anderen Sitzung speichert nichts, sondern zeigt beim Absenden das aktuelle Konto.
 window.addEventListener('storage', (e) => {
   if (e.key === null || e.key === 'wb_session' || e.key === 'wb_user') renderNav();
+  if (e.key === null || e.key === LAST_GAME_KEY || e.key.startsWith('wb_player_')) renderResume();
 });

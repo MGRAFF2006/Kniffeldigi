@@ -1062,6 +1062,25 @@ test('a game deleted on the server stops polling instead of showing a stale boar
   assert.equal(f.probe.getGame(), null);
 });
 
+test('a late lost-seat response reloads with the new seat but keeps the game another tab opened last', async () => {
+  const f = fixture();
+  f.storage.set('wb_player_AAAAA', 'old-seat');
+  f.navigate('#/game/AAAAA');
+  assert.equal(f.storage.get('wb_last_game'), 'AAAAA');
+  const late = f.take();
+  // Another tab rejoins this game and then opens a different one.
+  f.storage.set('wb_player_AAAAA', 'new-seat');
+  f.storage.set('wb_last_game', 'BBBBB');
+  late.resolve(game('AAAAA', 1));
+  await f.flush();
+  const retry = f.take();
+  assert.equal(retry.options.headers['X-Player-Token'], 'new-seat');
+  retry.resolve(seated('AAAAA', 2));
+  await f.flush();
+  assert.equal(f.renders.at(-1).you, 0);
+  assert.equal(f.storage.get('wb_last_game'), 'BBBBB');
+});
+
 test('the connection badge follows the newest request, not the last response to arrive', async () => {
   const f = fixture();
   await f.open('AAAAA');
