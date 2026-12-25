@@ -549,3 +549,50 @@ test('Papierblock: Updates anderer Spieler lassen Tabellenposition und Eingabe s
   await host.keyboard.type('or');
   assert.equal(await host.inputValue('#seat-name'), 'Doris');
 });
+
+test('Zwei Tabs: die zuletzt abgeschickte Anmeldung gilt', { timeout: 90_000 }, async () => {
+  const first = await newPlayer('Tab 1');
+  const register = async (username) => {
+    await first.goto(`${base}/#/register`);
+    await first.fill('#rg-user', username);
+    await first.fill('#rg-display', username);
+    await first.fill('#rg-pass', 'passwort123');
+    await first.click('#rg-submit');
+    await first.click('#nav-logout');
+    await first.waitForSelector('#topnav a.accent');
+  };
+  await register('anna');
+  await register('bernd');
+  const second = await first.context().newPage();
+  for (const [page, username] of [[first, 'anna'], [second, 'bernd']]) {
+    await page.goto(`${base}/#/login`);
+    await page.fill('#lg-user', username);
+    await page.fill('#lg-pass', 'passwort123');
+  }
+
+  // Die Antwort für Tab 1 kommt erst an, nachdem sich Tab 2 später angemeldet hat.
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let annaToken;
+  await first.route('**/api/auth/login', async (route) => {
+    const response = await route.fetch();
+    annaToken = (await response.json()).token;
+    await held;
+    await route.fulfill({ response });
+  });
+  const requested = first.waitForRequest('**/api/auth/login');
+  await first.click('#login-form button[type=submit]');
+  await requested;
+  await second.click('#login-form button[type=submit]');
+  await second.getByText('Hallo, bernd!').waitFor();
+  const ended = first.waitForResponse('**/api/auth/logout');
+  release();
+  await first.getByText('Du bist inzwischen als bernd angemeldet.').waitFor();
+  await ended;
+  for (const page of [first, second]) assert.equal(await page.locator('.userchip').innerText(), 'bernd');
+
+  // Annas ungenutzte Sitzung ist beendet, Bernds gilt noch.
+  const me = (token) => first.evaluate(async (token) => (await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })).status, token);
+  assert.equal(await me(annaToken), 401);
+  assert.equal(await me(await first.evaluate(() => localStorage.getItem('wb_session'))), 200);
+});

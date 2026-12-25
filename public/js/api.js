@@ -2,23 +2,44 @@
 
 const SESSION_KEY = 'wb_session';
 const USER_KEY = 'wb_user';
+const SIGN_IN_KEY = 'wb_signin_at';
 
 export function getSession() {
   return localStorage.getItem(SESSION_KEY);
 }
 
+/** Das Konto zur aktuellen Sitzung, sonst null. */
 export function getStoredUser() {
   try {
-    return JSON.parse(localStorage.getItem(USER_KEY));
+    const user = JSON.parse(localStorage.getItem(USER_KEY));
+    if (typeof user.username !== 'string' || typeof user.displayName !== 'string') return null;
+    // Ein anderer Tab schreibt Token und Konto nacheinander: dazwischen gehört das Konto zur alten Sitzung.
+    // Tabs mit einer älteren App-Version speichern noch kein `session`.
+    return !user.session || user.session === getSession() ? user : null;
   } catch {
     return null;
   }
 }
 
+/** Unveränderter Speicherstand, um Änderungen durch andere Tabs zu erkennen. */
+export function storedUserRecord() {
+  return localStorage.getItem(USER_KEY);
+}
+
+// Absendezeit der übernommenen Anmeldung, für alle Tabs. Eine Zeit in der Zukunft (Uhr verstellt) zählt nicht.
+export function lastSignInAt() {
+  const at = Number(localStorage.getItem(SIGN_IN_KEY));
+  return at <= Date.now() + 1000 ? at : 0;
+}
+
+export function setLastSignInAt(at) {
+  localStorage.setItem(SIGN_IN_KEY, String(at));
+}
+
 export function setSession(token, user) {
   if (token) {
     localStorage.setItem(SESSION_KEY, token);
-    localStorage.setItem(USER_KEY, JSON.stringify(user));
+    localStorage.setItem(USER_KEY, JSON.stringify({ ...user, session: token }));
   } else {
     localStorage.removeItem(SESSION_KEY);
     localStorage.removeItem(USER_KEY);
@@ -63,7 +84,7 @@ const REQUEST_TIMEOUT = 10_000;
 async function call(method, path, body, extraHeaders = {}) {
   const headers = { ...extraHeaders };
   const session = getSession();
-  if (session) headers.Authorization = `Bearer ${session}`;
+  if (session && !headers.Authorization) headers.Authorization = `Bearer ${session}`;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   const controller = new AbortController();
@@ -90,7 +111,7 @@ async function call(method, path, body, extraHeaders = {}) {
 export const api = {
   register: (username, displayName, password) => call('POST', '/auth/register', { username, displayName, password }),
   login: (username, password) => call('POST', '/auth/login', { username, password }),
-  logout: () => call('POST', '/auth/logout'),
+  logout: (token = getSession()) => call('POST', '/auth/logout', undefined, token ? { Authorization: `Bearer ${token}` } : {}),
   me: () => call('GET', '/auth/me'),
   updateProfile: (displayName) => call('PATCH', '/auth/me', { displayName }),
   changePassword: (oldPassword, newPassword) => call('POST', '/auth/password', { oldPassword, newPassword }),

@@ -1,6 +1,9 @@
 // Würfelblock – SPA mit Hash-Routing.
 
-import { api, getSession, getStoredUser, playerTokenFor, removePlayerToken, setPlayerToken, setSession } from './api.js';
+import {
+  api, getSession, getStoredUser, lastSignInAt, playerTokenFor, removePlayerToken, setLastSignInAt, setPlayerToken, setSession,
+  storedUserRecord,
+} from './api.js';
 import { LABELS, MODES, allCategories, jokerApplies, manualScoreOptions, scoreCategory } from './rules.js';
 
 const app = document.getElementById('app');
@@ -1058,18 +1061,30 @@ function latestSubmission() {
   };
 }
 
-// Anmeldungen/Registrierungen dieses Tabs gelten in Absende-Reihenfolge: eine Antwort gilt nur, wenn
-// keine später hier abgeschickte Anmeldung schon übernommen wurde. Ein Abmelden zählt nicht – es darf
-// eine danach abgeschickte Anmeldung nicht verwerfen. Zwischen Tabs gewinnt die zuletzt eingetroffene
-// Anmeldung; die Kontoanzeige folgt ihr über das storage-Ereignis.
-let signInsSubmitted = 0;
-let signInApplied = 0;
+// Anmeldungen/Registrierungen gelten in Absende-Reihenfolge, auch zwischen Tabs: Eine Antwort gilt nur,
+// wenn keine später abgeschickte Anmeldung schon übernommen wurde. Ein Abmelden zählt nicht – es darf
+// eine Anmeldung nicht verwerfen.
+let lastSubmittedAt = 0;
+function signInAttempt() {
+  lastSubmittedAt = Math.max(Date.now(), lastSubmittedAt + 1);
+  return lastSubmittedAt;
+}
 
 // Weiterleitung und Hinweis nur, wenn das Formular dem Nutzer noch gehört (owned).
 function signedIn(attempt, data, owned) {
-  if (attempt <= signInApplied) return false;
+  if (attempt < lastSignInAt()) {
+    // Diese Sitzung wird nirgends mehr verwendet.
+    api.logout(data.token).catch(() => {});
+    if (owned) {
+      renderNav();
+      const user = getStoredUser();
+      toast(user ? `Du bist inzwischen als ${user.displayName} angemeldet.` : 'Bitte melde dich noch einmal an.');
+      if (user) location.hash = '#/';
+    }
+    return false;
+  }
+  setLastSignInAt(attempt);
   setSession(data.token, data.user);
-  signInApplied = attempt;
   if (!owned) {
     sessionChanged();
     return false;
@@ -1100,7 +1115,7 @@ function viewLogin() {
     const errEl = document.getElementById('lg-error');
     errEl.textContent = '';
     const isLatest = submit();
-    const attempt = ++signInsSubmitted;
+    const attempt = signInAttempt();
     try {
       const data = await api.login(document.getElementById('lg-user').value.trim(), document.getElementById('lg-pass').value);
       if (!signedIn(attempt, data, isCurrentView(navigation) && isLatest())) return;
@@ -1145,7 +1160,7 @@ function viewRegister() {
     const username = document.getElementById('rg-user').value.trim();
     const display = document.getElementById('rg-display').value.trim() || username;
     const isLatest = submit();
-    const attempt = ++signInsSubmitted;
+    const attempt = signInAttempt();
     try {
       const data = await api.register(username, display, document.getElementById('rg-pass').value);
       if (!signedIn(attempt, data, isCurrentView(navigation) && isLatest())) return;
@@ -1167,8 +1182,16 @@ function viewRegister() {
 // auch wenn Einstellungen zwischendurch neu geöffnet werden.
 let profileSavePending = false;
 let passwordChangePending = false;
-// Zählt übernommene Namensänderungen, damit ein älteres /auth/me sie nicht zurücksetzt.
-let profileSavesApplied = 0;
+
+// Ein 401 kann auch „falsches Passwort“ heißen: Erst /auth/me zeigt, ob die Sitzung abgelaufen ist.
+async function endExpiredSession(err, session) {
+  if (err.status !== 401 || session !== getSession()) return false;
+  const stillValid = await api.me().then(() => true, (check) => check.status !== 401);
+  if (stillValid || session !== getSession()) return false;
+  endSession();
+  toast('Deine Sitzung ist abgelaufen. Bitte melde dich neu an.', true);
+  return true;
+}
 
 function finishPending(buttonId) {
   const button = document.getElementById(buttonId);
@@ -1253,15 +1276,18 @@ async function viewSettings() {
       const errEl = document.getElementById('st-error');
       errEl.textContent = '';
       try {
+        const stored = storedUserRecord();
         const data = await api.updateProfile(document.getElementById('st-display').value.trim());
         // Gespeichert ist gespeichert – auch wenn die Ansicht inzwischen gewechselt hat.
         if (session !== getSession()) return;
-        profileSavesApplied++;
-        setSession(session, data.user);
+        // Hat inzwischen auch ein anderer Tab gespeichert, weiß nur der Server, welcher Name gilt.
+        if (stored === storedUserRecord()) setSession(session, data.user);
         renderNav();
+        validateSession();
         if (!isCurrentView(navigation)) return;
         toast('Anzeigename gespeichert!');
       } catch (err) {
+        if (await endExpiredSession(err, session)) return;
         if (!isCurrentView(navigation)) return;
         errEl.textContent = err.message;
       } finally {
@@ -1284,6 +1310,7 @@ async function viewSettings() {
         document.getElementById('pass-form').reset();
         toast('Passwort geändert!');
       } catch (err) {
+        if (await endExpiredSession(err, session)) return;
         if (!isCurrentView(navigation)) return;
         errEl.textContent = err.message;
       } finally {
@@ -1369,12 +1396,12 @@ function route() {
 async function validateSession() {
   const session = getSession();
   if (!session) return;
-  const profileSaves = profileSavesApplied;
+  const stored = storedUserRecord();
   try {
     const data = await api.me();
     if (session !== getSession()) return;
-    // Ein inzwischen gespeicherter Anzeigename ist neuer als diese Antwort.
-    if (profileSaves === profileSavesApplied) setSession(session, data.user);
+    // Ein inzwischen gespeicherter Anzeigename ist neuer als diese Antwort, auch aus einem anderen Tab.
+    if (stored === storedUserRecord()) setSession(session, data.user);
   } catch (err) {
     if (session !== getSession()) return;
     if (err.status === 401) endSession();

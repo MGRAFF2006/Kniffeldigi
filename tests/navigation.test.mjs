@@ -6,7 +6,7 @@ import test from 'node:test';
 import * as rules from '../public/js/rules.js';
 
 const apiSource = readFileSync(new URL('../public/js/api.js', import.meta.url), 'utf8').replace(/^export /gm, '');
-const appSource = readFileSync(new URL('../public/js/app.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
+const appSource = readFileSync(new URL('../public/js/app.js', import.meta.url), 'utf8').replace(/^import [^;]*;\n/gm, '');
 
 // Tabs of one browser share localStorage; pass the same storage to model a second tab.
 // `storageFull` makes every write throw like a browser whose storage quota is exhausted.
@@ -291,7 +291,7 @@ test('settings history cannot write into a reopened settings page or clear a new
   assert.doesNotMatch(f.elements.get('history-area').innerHTML ?? '', /old-history/);
   f.navigate('#/settings');
   const failure = f.take();
-  f.probe.setSession('new-session', { displayName: 'New' });
+  f.probe.setSession('new-session', { username: 'fixture', displayName: 'New' });
   failure.resolve({ error: 'expired' }, 401);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.probe.getSession(), 'new-session');
@@ -332,12 +332,12 @@ test('expired history before startup validation still leaves signed-out settings
 test('startup session validation cannot overwrite or remove a replacement session', async () => {
   for (const status of [200, 401]) {
     const f = fixture();
-    f.probe.setSession('old-session', { displayName: 'Old' });
+    f.probe.setSession('old-session', { username: 'fixture', displayName: 'Old' });
     const validation = f.probe.validateSession();
     const response = f.take();
     assert.equal(response.options.headers.Authorization, 'Bearer old-session');
-    f.probe.setSession('new-session', { displayName: 'New' });
-    response.resolve({ user: { displayName: 'Old response' }, error: 'expired' }, status);
+    f.probe.setSession('new-session', { username: 'fixture', displayName: 'New' });
+    response.resolve({ user: { username: 'fixture', displayName: 'Old response' }, error: 'expired' }, status);
     await validation;
     assert.equal(f.probe.getSession(), 'new-session');
     assert.equal(f.probe.getStoredUser().displayName, 'New');
@@ -348,7 +348,7 @@ test('account session changes do not freeze a loading or open game', async () =>
   // Game state and actions are authorized by the seat token, so an expired startup session
   // or a sign-out in another tab must not strand the game view.
   const f = fixture();
-  f.probe.setSession('expired-session', { displayName: 'Fixture' });
+  f.probe.setSession('expired-session', { username: 'fixture', displayName: 'Fixture' });
   f.navigate('#/watch/AAAAA');
   const load = f.take();
   const validation = f.probe.validateSession();
@@ -361,7 +361,7 @@ test('account session changes do not freeze a loading or open game', async () =>
   assert.equal(f.renders.length, 1);
   assert.equal(f.intervals.size, 1);
 
-  f.probe.setSession('other-tab', { displayName: 'Other' });
+  f.probe.setSession('other-tab', { username: 'fixture', displayName: 'Other' });
   f.probe.setSession(null);
   const poll = f.probe.pollGame();
   f.take().resolve(game('AAAAA', 2));
@@ -387,7 +387,7 @@ test('late password and profile saves do not reset new forms or display stale no
   f.navigate('#/settings');
   f.take().resolve({ games: [], stats: [] });
   passwordResponse.resolve({ success: true });
-  profileResponse.resolve({ user: { displayName: 'Saved name' } });
+  profileResponse.resolve({ user: { username: 'fixture', displayName: 'Saved name' } });
   await Promise.all([password, profile]);
   assert.equal(f.elements.get('pass-form').wasReset, undefined);
   // The server saved the name, so the cached account (and the next settings view) shows it.
@@ -401,7 +401,7 @@ test('late login keeps its session without redirecting; it cannot replace a newe
   const lateLogin = f.click('login-form', 'submit');
   const response = f.take();
   f.navigate('#/register');
-  response.resolve({ token: 'late-session', user: { displayName: 'Late' } });
+  response.resolve({ token: 'late-session', user: { username: 'fixture', displayName: 'Late' } });
   await lateLogin;
   // The server created this session; dropping it would leave the user silently signed out.
   assert.equal(f.probe.getSession(), 'late-session');
@@ -414,17 +414,18 @@ test('late login keeps its session without redirecting; it cannot replace a newe
   const oldResponse = f.take();
   f.navigate('#/register');
   const newerRegistration = f.click('reg-form', 'submit');
-  f.take().resolve({ token: 'newer-session', user: { displayName: 'Newer' } });
+  f.take().resolve({ token: 'newer-session', user: { username: 'fixture', displayName: 'Newer' } });
   await newerRegistration;
-  oldResponse.resolve({ token: 'old-session', user: { displayName: 'Old' } });
+  oldResponse.resolve({ token: 'old-session', user: { username: 'fixture', displayName: 'Old' } });
   await oldLogin;
   assert.equal(f.probe.getSession(), 'newer-session');
+  assert.equal(f.take().options.headers.Authorization, 'Bearer old-session', 'the unused session is ended');
   assert.equal(f.probe.getStoredUser().displayName, 'Newer');
   f.probe.setSession(null);
   f.notices.length = 0;
   f.navigate('#/login');
   const login = f.click('login-form', 'submit');
-  f.take().resolve({ token: 'session', user: { displayName: 'Fixture' } });
+  f.take().resolve({ token: 'session', user: { username: 'fixture', displayName: 'Fixture' } });
   await login;
   assert.equal(f.probe.getSession(), 'session');
   assert.equal(f.location.hash, '#/');
@@ -440,8 +441,8 @@ test('overlapping sign-ins keep the newest submission in either response order',
     f.navigate('#/register');
     const registration = f.click('reg-form', 'submit');
     const registrationResponse = f.take();
-    const older = () => loginResponse.resolve({ token: 'session-a', user: { displayName: 'A' } });
-    const newer = () => registrationResponse.resolve({ token: 'session-b', user: { displayName: 'B' } }, 201);
+    const older = () => loginResponse.resolve({ token: 'session-a', user: { username: 'fixture', displayName: 'A' } });
+    const newer = () => registrationResponse.resolve({ token: 'session-b', user: { username: 'fixture', displayName: 'B' } }, 201);
     if (newerFirst) { newer(); await registration; older(); await login; }
     else { older(); await login; newer(); await registration; }
     assert.equal(f.probe.getSession(), 'session-b');
@@ -489,17 +490,17 @@ test('logout clears only its session and preserves a newer route without stale n
   assert.deepEqual(f.notices, []);
   // The preserved form still works after the session it was opened under has ended.
   const login = f.click('login-form', 'submit');
-  f.take().resolve({ token: 'next-session', user: { displayName: 'Next' } });
+  f.take().resolve({ token: 'next-session', user: { username: 'fixture', displayName: 'Next' } });
   await login;
   assert.equal(f.probe.getSession(), 'next-session');
   assert.equal(f.location.hash, '#/');
   f.notices.length = 0;
 
-  f.probe.setSession('old-session', { displayName: 'Old' });
+  f.probe.setSession('old-session', { username: 'fixture', displayName: 'Old' });
   f.probe.renderNav();
   const oldLogout = f.click('nav-logout');
   const oldResponse = f.take();
-  f.probe.setSession('new-session', { displayName: 'New' });
+  f.probe.setSession('new-session', { username: 'fixture', displayName: 'New' });
   oldResponse.resolve({ success: true });
   await oldLogout;
   assert.equal(f.probe.getSession(), 'new-session');
@@ -670,9 +671,7 @@ test('a game keeps acting with its own seat when another tab joins the same game
   assert.equal(tabA.take().options.headers['X-Player-Token'], 'seat-a');
 });
 
-test('across tabs the last sign-in response wins, and every successful sign-in completes', async () => {
-  // Two tabs sign in concurrently, in either response order. Each tab's own sign-in redirects and greets;
-  // the browser keeps the response that arrived last, and the other tab's account display follows it.
+test('across tabs the last submitted sign-in wins, and neither tab is left stranded', async () => {
   for (const tab1First of [true, false]) {
     const storage = new Map();
     const tab1 = fixture({ storage });
@@ -681,22 +680,89 @@ test('across tabs the last sign-in response wins, and every successful sign-in c
     tab2.navigate('#/login');
     const loginA = tab1.click('login-form', 'submit');
     const responseA = tab1.take();
+    await new Promise((resolve) => setTimeout(resolve, 5));
     const loginB = tab2.click('login-form', 'submit');
     const responseB = tab2.take();
     const a = async () => { responseA.resolve({ token: 'session-a', user: { username: 'a', displayName: 'A' } }); await loginA; };
     const b = async () => { responseB.resolve({ token: 'session-b', user: { username: 'b', displayName: 'B' } }); await loginB; };
     if (tab1First) { await a(); await b(); } else { await b(); await a(); }
-    for (const [tab, name] of [[tab1, 'A'], [tab2, 'B']]) {
-      assert.equal(tab.location.hash, '#/');
-      assert.deepEqual(tab.notices.map(([message]) => message), [`Hallo, ${name}!`]);
-      assert.equal(tab.elements.get('lg-error')?.textContent ?? '', '');
+
+    assert.equal(tab1.probe.getSession(), 'session-b');
+    assert.equal(tab1.probe.getStoredUser().displayName, 'B');
+    assert.equal(tab1.location.hash, '#/');
+    assert.equal(tab2.location.hash, '#/');
+    assert.deepEqual(tab2.notices.map(([message]) => message), ['Hallo, B!']);
+    assert.deepEqual(tab1.notices.map(([message]) => message), [tab1First ? 'Hallo, A!' : 'Du bist inzwischen als B angemeldet.']);
+    if (!tab1First) {
+      // The session nobody uses is ended on the server, not the one just installed.
+      const logout = tab1.take();
+      assert.equal(logout.url, '/api/auth/logout');
+      assert.equal(logout.options.headers.Authorization, 'Bearer session-a');
     }
-    const last = tab1First ? 'B' : 'A';
-    assert.equal(storage.has('wb_session'), true);
-    assert.equal(tab1.probe.getSession(), `session-${last.toLowerCase()}`);
-    const other = tab1First ? tab1 : tab2;
-    other.storageEvent('wb_session');
-    assert.match(other.elements.get('topnav').innerHTML, new RegExp(`>${last}<`));
+    tab1.storageEvent('wb_user');
+    assert.match(tab1.elements.get('topnav').innerHTML, />B</);
+  }
+});
+
+test('a sign-in time from a clock that ran ahead does not block signing in', async () => {
+  const f = fixture({ storage: new Map([['wb_signin_at', String(Date.now() + 86_400_000)]]) });
+  f.navigate('#/login');
+  const login = f.click('login-form', 'submit');
+  f.take().resolve({ token: 'session-a', user: { username: 'a', displayName: 'A' } });
+  await login;
+  assert.equal(f.probe.getSession(), 'session-a');
+});
+
+test('the navbar never shows an account whose token another tab has already replaced', () => {
+  const f = fixture();
+  f.probe.setSession('session-a', { username: 'a', displayName: 'Alice' });
+  f.probe.renderNav();
+  assert.match(f.elements.get('topnav').innerHTML, /Alice/);
+  // The other tab writes the token first, the account second.
+  f.storage.set('wb_session', 'session-b');
+  f.storageEvent('wb_session');
+  assert.doesNotMatch(f.elements.get('topnav').innerHTML, /Alice|Abmelden/);
+  f.storage.set('wb_user', JSON.stringify({ username: 'b', displayName: 'Bob', session: 'session-b' }));
+  f.storageEvent('wb_user');
+  assert.match(f.elements.get('topnav').innerHTML, /Bob[^]*Abmelden/);
+  // Records written by an older app version, and unreadable ones.
+  f.storage.set('wb_user', JSON.stringify({ username: 'b', displayName: 'Bob' }));
+  assert.equal(f.probe.getStoredUser().displayName, 'Bob');
+  for (const broken of ['{}', 'null', '{']) {
+    f.storage.set('wb_user', broken);
+    assert.equal(f.probe.getStoredUser(), null);
+  }
+});
+
+test('startup validation cannot revert a name saved in another tab meanwhile', async () => {
+  const storage = new Map();
+  const tab1 = fixture({ storage });
+  const tab2 = fixture({ storage });
+  tab1.probe.setSession('session-a', { username: 'a', displayName: 'Old' });
+  const validation = tab1.probe.validateSession();
+  tab2.probe.setSession('session-a', { username: 'a', displayName: 'New' });
+  tab1.take().resolve({ user: { username: 'a', displayName: 'Old' } });
+  await validation;
+  assert.equal(tab1.probe.getStoredUser().displayName, 'New');
+});
+
+test('saving settings with an expired session signs out; a wrong password does not', async () => {
+  for (const expired of [true, false]) {
+    const f = fixture();
+    f.probe.setSession('session-a', { username: 'a', displayName: 'A' });
+    f.navigate('#/settings');
+    f.take().resolve({ games: [], stats: [] });
+    await f.flush();
+    const change = f.click('pass-form', 'submit');
+    f.take().resolve({ error: 'Das aktuelle Passwort ist falsch.' }, 401);
+    await f.flush();
+    const check = f.take();
+    assert.equal(check.url, '/api/auth/me');
+    check.resolve(expired ? { error: 'Nicht eingeloggt.' } : { user: { username: 'a', displayName: 'A' } }, expired ? 401 : 200);
+    await change;
+    assert.equal(f.probe.getSession(), expired ? null : 'session-a');
+    if (expired) assert.equal(f.elements.has('pass-form'), false);
+    else assert.equal(f.elements.get('st-error').textContent, 'Das aktuelle Passwort ist falsch.');
   }
 });
 
@@ -837,6 +903,7 @@ test('a tab sends one profile save and one password change at a time, even acros
     assert.equal(f.pending.length, 0);
     firstResponse.resolve(response);
     await first;
+    if (form === 'profile-form') f.take().resolve(response); // /auth/me confirms the saved name
     assert.equal(f.elements.get(button).disabled, false, 'the current form is usable again');
     // A failure unlocks too, and the current view shows it.
     const second = f.click(form, 'submit');
@@ -866,6 +933,8 @@ test('a name saved in another tab updates the navbar without rebuilding open set
   assert.equal(f.elements.get('app').innerHTML, form, 'the open form was not rebuilt');
   assert.equal(f.elements.get('st-display').value, 'Entwurf');
   response.resolve({ error: 'Das aktuelle Passwort ist falsch.' }, 401);
+  await f.flush();
+  f.take().resolve({ user: { username: 'fixture', displayName: 'Anderer Tab' } });
   await change;
   assert.equal(f.elements.get('st-error').textContent, 'Das aktuelle Passwort ist falsch.');
 });
@@ -1015,4 +1084,41 @@ test('the connection badge follows the newest request, not the last response to 
   await action;
   assert.equal(offline(), false, 'a rejected action still proves the connection');
   assert.match(f.elements.get('game-status').outerHTML, /Lobby/);
+});
+
+test('a late profile response cannot leave a name another tab replaced on the server', async () => {
+  // This tab saves Andrea; before the response arrives, another tab saves Anna again. The stored account
+  // is unchanged by that, so only the server can tell which name counts.
+  const f = fixture();
+  f.probe.setSession('session', { username: 'fixture', displayName: 'Anna' });
+  f.navigate('#/settings');
+  f.take().resolve({ games: [], stats: [] });
+  await f.flush();
+  f.elements.get('st-display').value = 'Andrea';
+  const save = f.click('profile-form', 'submit');
+  f.take().resolve({ user: { username: 'fixture', displayName: 'Andrea' } });
+  await save;
+  const check = f.take();
+  assert.equal(check.url, '/api/auth/me');
+  check.resolve({ user: { username: 'fixture', displayName: 'Anna' } });
+  await f.flush();
+  assert.match(f.elements.get('topnav').innerHTML, />Anna</);
+  assert.equal(f.probe.getStoredUser().displayName, 'Anna');
+});
+
+test('a late profile response keeps the newer name of another tab even if the check fails', async () => {
+  const storage = new Map();
+  const f = fixture({ storage });
+  f.probe.setSession('session', { username: 'fixture', displayName: 'Anna' });
+  f.navigate('#/settings');
+  f.take().resolve({ games: [], stats: [] });
+  await f.flush();
+  f.elements.get('st-display').value = 'Andrea';
+  const save = f.click('profile-form', 'submit');
+  storage.set('wb_user', JSON.stringify({ username: 'fixture', displayName: 'Bianca', session: 'session' }));
+  f.take().resolve({ user: { username: 'fixture', displayName: 'Andrea' } });
+  await save;
+  f.take().reject(new TypeError('Failed to fetch'));
+  await f.flush();
+  assert.match(f.elements.get('topnav').innerHTML, />Bianca</);
 });
