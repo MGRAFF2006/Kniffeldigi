@@ -3,6 +3,10 @@ name = "wuerfelblock"
 main = "src/worker.js"
 compatibility_date = "2026-07-01"
 
+# Läuft vor jedem Deploy: Workers Builds darf nur main veröffentlichen.
+[build]
+command = "node scripts/check-deploy-branch.mjs"
+
 [assets]
 directory = "./public"
 binding = "ASSETS"

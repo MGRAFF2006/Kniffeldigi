@@ -62,7 +62,7 @@ node tests/rules.test.mjs
 
 Das Datenbankschema wird beim ersten API-Request angelegt. Alternativ kann es vorab mit `npx wrangler d1 execute wuerfelblock-db --remote --file=schema.sql` erstellt werden.
 
-Für automatische Deployments das Repository über die Git-Integration im Cloudflare-Dashboard mit einem Worker verbinden: kein Build-Kommando, Deploy-Kommando `npx wrangler deploy`.
+Für automatische Deployments das Repository über die Git-Integration im Cloudflare-Dashboard mit einem Worker verbinden: kein Build-Kommando, Deploy-Kommando `npx wrangler deploy`. Workers Builds baut dabei auch andere Branches. Damit sie nicht in der Produktion landen, bricht `scripts/check-deploy-branch.mjs` das Deployment überall außer auf `main` ab; der Cloudflare-Check eines Pull Requests ist deshalb rot. Wer die Builds für andere Branches in den Worker-Einstellungen abschaltet, bekommt auch keinen roten Check.
 
 Die Handler unter `functions/api/` bleiben mit Pages Functions kompatibel. Bei einer Bereitstellung als Cloudflare Pages muss das D1-Binding `DB` in den Projekteinstellungen gesetzt werden; das Ausgabeverzeichnis ist `public`.
 
@@ -76,6 +76,7 @@ Die Handler unter `functions/api/` bleiben mit Pages Functions kompatibel. Bei e
 | `functions/api/_lib/game.js` | Spielzustand, Züge und Persistenz |
 | `functions/api/_lib/schema.js` | D1-Schema und Bootstrap beim ersten Request |
 | `src/worker.js` | Worker-Einstiegspunkt und API-Routing |
+| `scripts/check-deploy-branch.mjs` | Verhindert Deployments von anderen Branches als `main` |
 | `schema.sql` | D1-Schema |
 | `tests/` | Regeltests, API-Test und Screenshot-Skript |
 
