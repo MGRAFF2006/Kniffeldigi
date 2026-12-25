@@ -13,7 +13,7 @@ Vanilla JavaScript im Browser, ein **Cloudflare Worker** für die API und **D1**
 ## Eine Runde spielen
 
 1. Spiel erstellen und **Kniffel** oder **Yatzy** auswählen.
-2. Den Spielcode mit den Mitspielern teilen.
+2. Den fünfstelligen Spielcode oder den Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
 3. Mit echten Würfeln spielen und die Punkte auf dem eigenen Bogen eintragen.
 
 Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.

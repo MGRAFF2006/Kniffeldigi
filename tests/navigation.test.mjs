@@ -110,6 +110,12 @@ function game(code, version) {
   return { code, version, state: { mode: 'kniffel', modeName: code, entry: 'manual', status: 'lobby', players: [], log: [], you: null } };
 }
 
+function seated(code, version) {
+  const data = game(code, version);
+  data.state.you = 0;
+  return data;
+}
+
 test('old polls cannot overwrite another game or a reopened instance of the same code', async () => {
   const f = fixture();
   await f.open('AAAAA');
@@ -131,14 +137,14 @@ test('old polls cannot overwrite another game or a reopened instance of the same
 
 test('pending initial loads and errors cannot replace a newer route or create another poller', async () => {
   const f = fixture();
-  f.navigate('#/game/AAAAA');
+  f.navigate('#/watch/AAAAA');
   const response = f.take();
   await f.open('BBBBB');
   response.resolve(game('AAAAA', 8));
   await f.flush();
   assert.equal(f.renders.length, 1);
   assert.equal(f.intervals.size, 1);
-  f.navigate('#/game/CCCCC');
+  f.navigate('#/watch/CCCCC');
   const failure = f.take();
   f.navigate('#/login');
   const login = f.elements.get('app').innerHTML;
@@ -150,7 +156,7 @@ test('pending initial loads and errors cannot replace a newer route or create an
 
 test('active load errors still render and unchanged poll responses remain harmless', async () => {
   const f = fixture();
-  f.navigate('#/game/AAAAA');
+  f.navigate('#/watch/AAAAA');
   f.take().resolve({ error: 'missing game' }, 404);
   await f.flush();
   assert.match(f.elements.get('app').innerHTML, /missing game/);
@@ -644,7 +650,7 @@ test('a game keeps acting with its own seat when another tab joins the same game
   await joinA;
   assert.equal(tabA.location.hash, '#/game/AAAAA');
   tabA.navigate(tabA.location.hash);
-  tabA.take().resolve(game('AAAAA', 1));
+  tabA.take().resolve(seated('AAAAA', 1));
   await tabA.flush();
   responseB.resolve({ code: 'AAAAA', playerToken: 'seat-b' });
   await joinB;
