@@ -264,3 +264,28 @@ test('a restored Kniffel bonus needs a scored Kniffel', () => {
   restore(state, alice.token, withKniffel);
   assert.equal(alice.extraYahtzees, 1);
 });
+
+test('replaying on one block keeps the saved game far below the 2 MB row limit of D1', () => {
+  const state = newGameState('yatzy', 'manual');
+  const players = Array.from({ length: 8 }, (_, i) => addPlayer(state, `Spieler ${i}`));
+  let entries = 0;
+  for (let round = 0; round < 20; round++) {
+    for (const player of players) fill(state, player);
+    entries = state.log.length;
+    if (round < 19) applyAction(state, players[0].token, { type: 'reset' });
+  }
+  assert.ok(JSON.stringify(state).length < 1_000_000, `${JSON.stringify(state).length} characters`);
+  assert.equal(entries, 8 + 20 * 121 + 19, 'the log text stays complete');
+
+  const log = publicState(state, players[0].token).log;
+  const lastGame = log.slice(-121);
+  assert.ok(lastGame.every((entry) => entry.canRevert), 'the whole current game can be restored');
+  assert.equal(log[0].canRevert, false);
+  assert.throws(() => restore(state, players[0].token, state.log[0]), /kann nicht wiederhergestellt werden/);
+});
+
+test('restoring the newest entry again and again does not nest its text', () => {
+  const { state, players: [alice] } = manualGame();
+  for (let i = 0; i < 200; i++) restore(state, alice.token, state.log.at(-1));
+  assert.ok(state.log.every((entry) => entry.text.length < 200));
+});
