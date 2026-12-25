@@ -1,6 +1,6 @@
 // Würfelblock – SPA mit Hash-Routing.
 
-import { api, getSession, getStoredUser, playerTokenFor, setPlayerToken, setSession } from './api.js';
+import { api, getSession, getStoredUser, playerTokenFor, removePlayerToken, setPlayerToken, setSession } from './api.js';
 import { LABELS, MODES, allCategories, jokerApplies, manualScoreOptions, scoreCategory } from './rules.js';
 
 const app = document.getElementById('app');
@@ -111,7 +111,10 @@ function renderNav() {
 
 // ===== Landing =====
 
-function viewLanding() {
+const GAME_CODE = /^[A-Z0-9]{5}$/;
+
+// inviteCode: Code aus einem Einladungslink, der auf diesem Gerät noch keinen Platz hat.
+function viewLanding(inviteCode = null) {
   const navigation = navigationGeneration;
   document.title = 'Würfelblock – Kniffel & Yatzy online';
   const name = defaultName();
@@ -128,11 +131,11 @@ function viewLanding() {
 
     <div class="landing-grid">
       <section class="sheet" aria-labelledby="join-title">
-        <div class="sheet-head"><h2 id="join-title">Spiel beitreten</h2><span class="sub">Code eingeben &amp; loslegen</span></div>
+        <div class="sheet-head"><h2 id="join-title">Spiel beitreten</h2><span class="sub">${inviteCode === null ? 'Code eingeben &amp; loslegen' : 'Einladung · Name eingeben'}</span></div>
         <div class="sheet-body">
           <div class="name-line">
             <label for="join-code">Spielcode:</label>
-            <input id="join-code" class="code-input" maxlength="5" placeholder="ABC12" autocomplete="off" spellcheck="false" />
+            <input id="join-code" class="code-input" maxlength="5" placeholder="ABC23" autocomplete="off" spellcheck="false" value="${esc(inviteCode)}" />
           </div>
           <div class="name-line">
             <label for="join-name">Dein Name:</label>
@@ -142,7 +145,7 @@ function viewLanding() {
             <button class="btn red big" id="btn-join">Mitspielen</button>
             <button class="btn ghost" id="btn-watch">Live ansehen</button>
           </div>
-          <p class="error-text" id="join-error"></p>
+          <p class="error-text" id="join-error" role="alert"></p>
         </div>
       </section>
 
@@ -226,6 +229,15 @@ function viewLanding() {
   const codeInput = document.getElementById('join-code');
   codeInput.addEventListener('input', () => (codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, '')));
 
+  const joinError = document.getElementById('join-error');
+  function readCode() {
+    const code = codeInput.value.trim();
+    const valid = GAME_CODE.test(code);
+    joinError.textContent = valid ? '' : 'Bitte gib den 5-stelligen Spielcode ein.';
+    return valid ? code : null;
+  }
+  if (inviteCode !== null) readCode();
+
   let selectedMode = 'kniffel';
   let selectedEntry = 'manual';
   bindRadioGroup('.mode-card', (card) => { selectedMode = card.dataset.mode; });
@@ -243,38 +255,34 @@ function viewLanding() {
   });
 
   document.getElementById('btn-join').addEventListener('click', async () => {
-    const code = codeInput.value.trim();
+    const code = readCode();
+    if (!code) return;
     const playerName = document.getElementById('join-name').value.trim();
-    const errEl = document.getElementById('join-error');
-    errEl.textContent = '';
-    if (code.length < 4) { errEl.textContent = 'Bitte gib den 5-stelligen Spielcode ein.'; return; }
-    if (playerTokenFor(code)) { location.hash = `#/game/${code}`; return; }
-    if (playerName.length < 2) { errEl.textContent = 'Bitte gib deinen Namen ein (mind. 2 Zeichen).'; return; }
+    if (playerTokenFor(code)) { openGame(code); return; }
+    if (playerName.length < 2) { joinError.textContent = 'Bitte gib deinen Namen ein (mind. 2 Zeichen).'; return; }
     try {
       rememberName(playerName);
       const data = await api.joinGame(code, playerName);
       // Ein verspäteter Beitritt darf nicht den Platz ersetzen, den der Nutzer in diesem Spiel schon nutzt.
       if (isCurrentView(navigation) || !playerTokenFor(data.code)) setPlayerToken(data.code, data.playerToken);
       if (!isCurrentView(navigation)) return;
-      location.hash = `#/game/${data.code}`;
+      openGame(data.code);
     } catch (err) {
       if (!isCurrentView(navigation)) return;
-      errEl.textContent = err.message;
+      joinError.textContent = err.message;
     }
   });
 
   document.getElementById('btn-watch').addEventListener('click', async () => {
-    const code = codeInput.value.trim();
-    const errEl = document.getElementById('join-error');
-    errEl.textContent = '';
-    if (code.length < 4) { errEl.textContent = 'Bitte gib den 5-stelligen Spielcode ein.'; return; }
+    const code = readCode();
+    if (!code) return;
     try {
-      await api.gameState(code);
+      await api.gameState(code, undefined, null);
       if (!isCurrentView(navigation)) return;
       location.hash = `#/watch/${code}`;
     } catch (err) {
       if (!isCurrentView(navigation)) return;
-      errEl.textContent = err.message;
+      joinError.textContent = err.message;
     }
   });
 
@@ -295,6 +303,13 @@ function viewLanding() {
       errEl.textContent = err.message;
     }
   });
+}
+
+// Beim Beitritt über einen Einladungslink steht die Spiel-URL schon da: Dann gibt es kein hashchange.
+function openGame(code) {
+  const hash = `#/game/${code}`;
+  if (location.hash === hash) route();
+  else location.hash = hash;
 }
 
 // ===== Spielansicht (Spieler + Zuschauer) =====
@@ -342,13 +357,19 @@ function stopPolling() {
 async function viewGame(code, spectator) {
   // Der Platz gehört zur Spielansicht: ein Beitritt in einem anderen Tab ersetzt den
   // gemeinsamen gespeicherten Token, darf aber nicht für diese Ansicht weiterspielen.
-  const game = { code, version: 0, spectator, token: playerTokenFor(code) };
+  const game = { code, version: 0, spectator, token: spectator ? null : playerTokenFor(code) };
   currentGame = game;
   document.title = `Spiel ${code} – Würfelblock`;
   app.innerHTML = '<p class="muted loading"><span class="spin">🎲</span> Spiel wird geladen …</p>';
   try {
     const data = await api.gameState(code, undefined, game.token);
     if (!isCurrentGame(game)) return;
+    if (!spectator && data.state.you === null) {
+      // Der gespeicherte Platz existiert nicht mehr: wieder wie eine Einladung behandeln.
+      if (playerTokenFor(code) === game.token) removePlayerToken(code);
+      route();
+      return;
+    }
     game.code = data.code;
     game.version = data.version;
     renderGame(data.state);
@@ -1186,15 +1207,14 @@ function route() {
   closeEntryModal();
   const hash = currentHash();
   routedHash = hash;
-  const gameMatch = hash.match(/^#\/game\/([A-Za-z0-9]+)/);
-  const watchMatch = hash.match(/^#\/watch\/([A-Za-z0-9]+)/);
+  const gameMatch = hash.match(/^#\/(game|watch)\/(.*)$/);
 
   if (gameMatch) {
-    const code = gameMatch[1].toUpperCase();
-    // Ohne Spieler-Token ist die Spielansicht automatisch Zuschauermodus.
-    viewGame(code, !playerTokenFor(code));
-  } else if (watchMatch) {
-    viewGame(watchMatch[1].toUpperCase(), true);
+    const spectator = gameMatch[1] === 'watch';
+    const code = gameMatch[2].toUpperCase();
+    // Ohne Platz auf diesem Gerät ist der Spiellink eine Einladung: erst beitreten.
+    if (GAME_CODE.test(code) && (spectator || playerTokenFor(code))) viewGame(code, spectator);
+    else viewLanding(code);
   } else if (hash.startsWith('#/login')) {
     viewLogin();
   } else if (hash.startsWith('#/register')) {

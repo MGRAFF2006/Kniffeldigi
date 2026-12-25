@@ -94,8 +94,10 @@ process.on('exit', () => {
 process.once('SIGINT', () => process.exit(130));
 process.once('SIGTERM', () => process.exit(143));
 
-async function newPlayer(label) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
+
+async function newPlayer(label, device = { viewport: { width: 1280, height: 900 } }) {
+  const context = await browser.newContext(device);
   // Nur Google Fonts leer beantworten: Der Test bleibt offline-fähig und ein langsamer
   // CDN-Abruf kann ihn nicht ausbremsen. Alles andere läuft ungefiltert, damit Fehler
   // bei weiteren Ressourcen als console.error sichtbar bleiben.
@@ -295,4 +297,68 @@ test('analoger Kniffel-Abend: zwei Spieler, Korrektur, Zuschauer, Spielwechsel',
   await expectSheet(melanie, 'Erstes Spiel aktuell', { 'Peter/Fünfer': 15, 'Peter/Endsumme': 36 });
 
   assert.deepEqual(browserErrors, [], `Browserfehler:\n${browserErrors.join('\n')}`);
+});
+
+test('Einladung am Handy: beitreten, Code korrigieren, Zuschauer-Link', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  await host.context().grantPermissions(['clipboard-write', 'clipboard-read'], { origin: base });
+  const code = await createGame(host, 'Gastgeber');
+  const copied = async (button, notice) => {
+    await host.click(button);
+    await host.getByText(notice).waitFor();
+    return host.evaluate(() => navigator.clipboard.readText());
+  };
+  const invitation = await copied('#btn-copylink', 'Einladungslink kopiert!');
+  const watch = await copied('#btn-copywatch', 'Zuschauer-Link kopiert!');
+
+  // Neues Handy: Der Code steht schon da, zum Mitspielen fehlt nur der Name.
+  const guest = await newPlayer('Gast', PHONE);
+  await guest.goto(invitation);
+  const codeInput = guest.locator('#join-code');
+  await codeInput.waitFor();
+  assert.equal(await codeInput.inputValue(), code);
+  await guest.fill('#join-name', 'Gast');
+
+  // Zu kurzer und unbekannter Code: Meldung, und die Eingaben bleiben stehen.
+  await codeInput.fill(code.slice(0, 4));
+  await guest.click('#btn-join');
+  await guest.getByText('Bitte gib den 5-stelligen Spielcode ein.').waitFor();
+  await codeInput.fill('00000');
+  await guest.click('#btn-join');
+  await guest.getByText('Kein Spiel mit diesem Code gefunden.').waitFor();
+  assert.equal(await guest.inputValue('#join-name'), 'Gast');
+
+  await codeInput.fill(code.toLowerCase());
+  await guest.click('#btn-join');
+  await enter(guest, 'ones', 3);
+  // Derselbe Link führt danach zurück auf den eigenen Bogen.
+  await guest.reload();
+  await guest.waitForSelector('td.val.own-edit[data-cat="ones"][data-current="3"]');
+  await expectSheet(host, 'Gastgeber sieht den Gast', { 'Gast/Einser': 3 });
+
+  // Der Zuschauer-Link ist auch auf dem Gerät eines Mitspielers schreibgeschützt.
+  await host.goto(watch);
+  await expectShownGame(host, 'Zuschauer-Link', code, /Zuschauermodus/);
+  assert.equal(await host.locator('td.val.pick, td.val.own-edit, #btn-reset').count(), 0);
+
+  // Verstümmelte Links: korrigierbare Eingabe statt Fehlerseite oder falschem Spiel.
+  for (const broken of [code.slice(0, 4), `${code}!X`]) {
+    await guest.goto(`${base}/#/game/${broken}`);
+    await guest.waitForFunction((value) => document.querySelector('#join-code')?.value === value, broken);
+    await guest.getByText('Bitte gib den 5-stelligen Spielcode ein.').waitFor();
+  }
+
+  // Der Platz auf diesem Gerät wurde aufgegeben: Der Link lädt wieder zum Beitreten ein.
+  await guest.evaluate(async (code) => {
+    const headers = { 'Content-Type': 'application/json', 'X-Player-Token': localStorage.getItem(`wb_player_${code}`) };
+    await fetch(`/api/games/${code}/action`, { method: 'POST', headers, body: '{"type":"leave"}' });
+  }, code);
+  await guest.goto(invitation);
+  await guest.fill('#join-name', 'Gast');
+  await guest.click('#btn-join');
+  await guest.waitForSelector('td.val.pick.manual[data-cat="ones"]');
+
+  // Der unbekannte Code oben erzeugt genau diese eine Konsolenmeldung.
+  const unexpected = browserErrors.filter((error) => !error.includes('status of 404'));
+  assert.deepEqual(unexpected, [], `Browserfehler:\n${unexpected.join('\n')}`);
 });

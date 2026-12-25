@@ -33,6 +33,10 @@ export function setPlayerToken(code, token) {
   localStorage.setItem(`wb_player_${code}`, token);
 }
 
+export function removePlayerToken(code) {
+  localStorage.removeItem(`wb_player_${code}`);
+}
+
 export class ApiError extends Error {
   constructor(message, status) {
     super(message);
