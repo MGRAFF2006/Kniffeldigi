@@ -197,6 +197,12 @@ export function lastRound(players) {
   return ROUNDS.findLastIndex((round) => players.some((p) => typeof p.scores[round] === 'number')) + 1;
 }
 
+/** Punkteblock: Namen der Spieler, denen in einer gespielten Runde ein Eintrag fehlt. */
+export function playersWithGaps(players) {
+  const played = ROUNDS.slice(0, lastRound(players));
+  return players.filter((p) => played.some((round) => typeof p.scores[round] !== 'number')).map((p) => p.name);
+}
+
 /** Sind alle Felder eines Spielers ausgefüllt? */
 export function sheetComplete(mode, scores) {
   return allCategories(mode).every((cat) => typeof scores[cat] === 'number');

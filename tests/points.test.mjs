@@ -27,15 +27,48 @@ test('der Host beendet das Spiel; die Wertungsrichtung entscheidet', () => {
   }
 });
 
-test('eine Korrektur nach dem Ende berechnet nur die Rangliste neu', () => {
+test('eine Korrektur nach dem Ende ändert nur die Rangliste, auch beim Wiederherstellen', () => {
   const { state, host, guest, act } = setup();
   act(host, enter('r1', 5));
   act(guest, enter('r1', 7));
   act(host, { type: 'finish' });
+  state.finishedAt = 1234;
   act(host, enter('r1', 9, { overwrite: true, previous: 5 }));
-  assert.equal(state.status, 'finished');
-  assert.deepEqual(places(state), [['Ada', 9, 1], ['Bo', 7, 2]]);
+  const corrected = state.log.at(-1).id;
+  const check = () => {
+    assert.equal(state.status, 'finished');
+    assert.equal(state.finishedAt, 1234);
+    assert.deepEqual(places(state), [['Ada', 9, 1], ['Bo', 7, 2]]);
+  };
+  check();
   assert.throws(() => act(guest, enter('r2', 3)), /läuft gerade nicht/);
+  act(guest, { type: 'clear', category: 'r1' });
+  assert.equal(state.status, 'playing');
+  act(host, { type: 'revertLog', logId: corrected });
+  check();
+});
+
+test('das alte Ende gilt nicht für jemanden, der erst danach den Platz bekam', () => {
+  const { state, host, guest, act } = setup({ lowWins: true });
+  act(host, enter('r1', 5));
+  act(guest, enter('r1', 7));
+  act(host, { type: 'finish' });
+  const finished = state.log.at(-1).id;
+  act(guest, { type: 'clear', category: 'r1' });
+  act(guest, { type: 'leave' });
+  addPlayer(state, 'Cora', null);
+  act(host, { type: 'revertLog', logId: finished });
+  assert.equal(state.status, 'playing');
+  assert.equal(state.results, null);
+});
+
+test('Lücken muss der Host bestätigt haben; leere Werte sind keine 0', () => {
+  const { state, host, guest, act } = setup();
+  act(host, enter('r1', 5));
+  for (const value of [null, '', false, '7']) assert.throws(() => act(guest, enter('r1', value)), /nicht möglich/);
+  assert.throws(() => act(host, { type: 'finish', missing: [] }), /fehlen noch Einträge bei: Bo/);
+  act(host, { type: 'finish', missing: ['Bo'] });
+  assert.deepEqual(places(state), [['Ada', 5, 1], ['Bo', 0, 2]]);
 });
 
 test('Wiederherstellen öffnet ein zu früh beendetes Spiel und führt auch zurück ans Ende', () => {
@@ -72,7 +105,8 @@ test('ein voller Block zu acht bleibt weit unter der D1-Grenze von 2 MB', () => 
   for (let round = 1; round <= 40; round++) {
     for (let p = 0; p < 8; p++) applyAction(state, token, enter(`r${round}`, -9999, { forPlayer: p }));
   }
-  assert.equal(state.status, 'finished');
+  assert.equal(state.status, 'playing', 'auch nach Runde 40 beendet nur der Host');
+  applyAction(state, token, { type: 'finish' });
   const size = Buffer.byteLength(JSON.stringify(state));
   assert.ok(size < 1_500_000, `${size} Bytes`);
 });

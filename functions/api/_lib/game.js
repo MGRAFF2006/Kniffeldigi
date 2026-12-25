@@ -7,6 +7,7 @@ import {
   emptyScores,
   jokerApplies,
   lastRound,
+  playersWithGaps,
   scoreCategory,
   sheetComplete,
   totals,
@@ -132,6 +133,7 @@ function applySnapshot(state, snap) {
     // Nur mit denselben Spielern und vollen Bögen bleibt ein beendetes Spiel beendet. Sonst entscheiden
     // danach die Bögen (maybeFinishManual). Die Rangliste wird immer neu berechnet.
     const finished = snap.status === 'finished' && snap.players.length === state.players.length
+      && state.players.every((p) => byToken.has(p.token))
       && (MODES[state.mode].rounds || state.players.every((p) => sheetComplete(state.mode, p.scores)));
     state.status = finished ? 'finished' : 'playing';
     state.results = finished ? ranking(state) : null;
@@ -174,7 +176,7 @@ function requireCurrentPlayer(state, token) {
 
 /** Analogspiel beenden, sobald alle Bögen voll sind. */
 function maybeFinishManual(state) {
-  if (state.status !== 'playing' || state.players.length === 0) return;
+  if (MODES[state.mode].rounds || state.status !== 'playing' || state.players.length === 0) return;
   if (state.players.every((p) => sheetComplete(state.mode, p.scores))) finishGame(state);
 }
 
@@ -283,6 +285,10 @@ function applyGameAction(state, token, action) {
       if (!MODES[state.mode].rounds) throw new GameError('Dieses Spiel endet, sobald alle Bögen voll sind.');
       if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
       if (!lastRound(state.players)) throw new GameError('Es ist noch keine Runde eingetragen.');
+      // `missing` sind die Lücken, die der Host bestätigt hat. Inzwischen kann jemand ein Feld geleert haben.
+      const confirmed = Array.isArray(action.missing) ? action.missing : [];
+      const missing = playersWithGaps(state.players).filter((name) => !confirmed.includes(name));
+      if (missing.length) throw new GameError(`Es fehlen noch Einträge bei: ${missing.join(', ')}.`);
       finishGame(state);
       return;
     }
@@ -321,22 +327,24 @@ function applyGameAction(state, token, action) {
       if (state.entry !== 'manual') throw new GameError('In diesem Spiel wird digital gewürfelt.');
       const index = resolveManualTarget(state, actor, action);
       const overwrite = action.overwrite === true;
-      const wasFinished = state.status === 'finished';
-      if (overwrite) reopenManual(state);
-      if (state.status !== 'playing') throw new GameError('Das Spiel läuft gerade nicht.');
+      // Ein beendeter Punkteblock bleibt bei einer Korrektur beendet; nur die Rangliste ändert sich.
+      const rankingOnly = overwrite && !!MODES[state.mode].rounds && state.status === 'finished';
+      if (overwrite && !rankingOnly) reopenManual(state);
+      if (state.status !== 'playing' && !rankingOnly) throw new GameError('Das Spiel läuft gerade nicht.');
       const cat = String(action.category);
       if (!allCategories(state.mode).includes(cat)) throw new GameError('Unbekanntes Feld.');
       const player = state.players[index];
       const previous = player.scores[cat];
       if (previous !== null && !overwrite) throw new GameError('Dieses Feld ist schon ausgefüllt.');
       requireUnchanged(previous, action);
-      const value = Number(action.value);
+      const { value } = action;
       if (!validManualScore(state.mode, cat, value)) {
         throw new GameError(`${value} ist bei „${CAT_NAMES[state.mode][cat]}“ nicht möglich.`);
       }
       player.scores[cat] = value;
       // Bonus-Kniffel zählen nur zu einem eingetragenen Kniffel (50).
       if (cat === 'kniffel' && value !== 50) player.extraYahtzees = 0;
+      if (rankingOnly) state.results = ranking(state);
       const byHost = index !== actor;
       pushLog(
         state,
@@ -352,9 +360,7 @@ function applyGameAction(state, token, action) {
               ? `${state.players[actor].name} trägt für ${player.name} ${value} Punkte bei „${CAT_NAMES[state.mode][cat]}“ ein.`
               : `${player.name} trägt ${value} Punkte bei „${CAT_NAMES[state.mode][cat]}“ ein.`
       );
-      // Eine Korrektur nach dem Ende ändert beim Punkteblock nur die Rangliste.
-      if (wasFinished && MODES[state.mode].rounds) finishGame(state);
-      else maybeFinishManual(state);
+      maybeFinishManual(state);
       return;
     }
 
