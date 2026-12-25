@@ -101,7 +101,8 @@ function applySnapshot(state, snap) {
     const saved = byToken.get(player.token);
     if (saved) {
       player.scores = { ...emptyScores(state.mode), ...saved.scores };
-      player.extraYahtzees = saved.extraYahtzees || 0;
+      // Ältere Snapshots können Boni zu einem später korrigierten Kniffel enthalten.
+      player.extraYahtzees = player.scores.kniffel === 50 ? saved.extraYahtzees || 0 : 0;
     } else {
       // Spieler kam erst nach diesem Stand dazu – leerer Bogen.
       player.scores = emptyScores(state.mode);
@@ -120,7 +121,14 @@ function applySnapshot(state, snap) {
     if (!state.turn || state.turn.player < 0 || state.turn.player >= state.players.length) {
       state.turn = freshTurn(0);
     }
-  } else if (state.entry === 'manual' && state.status === 'playing') {
+  } else if (state.entry === 'manual') {
+    // Nur mit denselben Spielern und vollen Bögen bleibt ein beendetes Spiel beendet. Sonst entscheiden
+    // danach die Bögen (maybeFinishManual). Die Rangliste wird immer neu berechnet.
+    const finished = snap.status === 'finished' && snap.players.length === state.players.length
+      && state.players.every((p) => sheetComplete(state.mode, p.scores));
+    state.status = finished ? 'finished' : 'playing';
+    state.results = finished ? ranking(state) : null;
+    state.finishedAt = finished ? snap.finishedAt : null;
     state.turn = null;
   }
 }
@@ -271,7 +279,7 @@ function applyGameAction(state, token, action) {
       }
       applySnapshot(state, entry.snap);
       pushLog(state, `${state.players[actor].name} stellt den Spielstand von „${entry.text}“ wieder her.`);
-      if (state.entry === 'manual' && state.status === 'playing') maybeFinishManual(state);
+      if (state.entry === 'manual') maybeFinishManual(state);
       return;
     }
 
@@ -436,22 +444,26 @@ function advanceTurn(state, lastIndex) {
   state.turn = freshTurn(next);
 }
 
-function finishGame(state) {
-  state.status = 'finished';
-  state.finishedAt = Date.now();
-  state.turn = null;
+function ranking(state) {
   const scored = state.players
     .map((p, i) => ({ index: i, name: p.name, userId: p.userId, total: totals(state.mode, p.scores, p.extraYahtzees).grandTotal }))
     .sort((a, b) => b.total - a.total);
   let place = 0;
   let lastTotal = null;
-  state.results = scored.map((entry, i) => {
+  return scored.map((entry, i) => {
     if (entry.total !== lastTotal) {
       place = i + 1;
       lastTotal = entry.total;
     }
     return { ...entry, place };
   });
+}
+
+function finishGame(state) {
+  state.status = 'finished';
+  state.finishedAt = Date.now();
+  state.turn = null;
+  state.results = ranking(state);
   const winners = state.results.filter((r) => r.place === 1).map((r) => r.name);
   pushLog(state, `Spiel beendet! ${winners.join(' & ')} gewinnt mit ${state.results[0].total} Punkten.`);
 }
