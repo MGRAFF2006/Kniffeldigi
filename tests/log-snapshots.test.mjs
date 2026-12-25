@@ -195,3 +195,72 @@ test('digital entries from a different roster stay visible but cannot be restore
   assert.equal(state.results, null);
   assert.deepEqual(state.players.map((p) => p.name), ['Alice']);
 });
+
+function manualGame(count = 1, mode = 'kniffel') {
+  const state = newGameState(mode, 'manual');
+  const players = ['Alice', 'Bob'].slice(0, count).map((name) => addPlayer(state, name));
+  return { state, players };
+}
+
+function fill(state, player, value = () => 0) {
+  for (const category of allCategories(state.mode)) {
+    applyAction(state, player.token, { type: 'enter', category, value: value(category) });
+  }
+}
+
+test('restoring a finished manual game after someone joined reopens it for the new player', () => {
+  const { state, players: [alice] } = manualGame();
+  fill(state, alice);
+  const finished = state.log.at(-1);
+  assert.equal(state.status, 'finished');
+  applyAction(state, alice.token, { type: 'clear', category: 'chance' });
+  const bob = addPlayer(state, 'Bob');
+
+  restore(state, alice.token, finished);
+  assert.equal(alice.scores.chance, 0);
+  assert.equal(state.status, 'playing', 'Bob has not filled his sheet yet');
+  assert.equal(state.results, null);
+  assert.equal(state.finishedAt, null);
+
+  // Older versions logged such a restore as finished although Bob's sheet was empty.
+  const legacy = state.log.at(-1);
+  legacy.snap.status = 'finished';
+  restore(state, alice.token, legacy);
+  assert.equal(state.status, 'playing');
+
+  fill(state, bob);
+  assert.equal(state.status, 'finished');
+  assert.deepEqual(state.results.map((r) => r.name).sort(), ['Alice', 'Bob']);
+});
+
+test('restoring a finished manual game with the same players finishes it with a full ranking', () => {
+  const { state, players: [alice, bob] } = manualGame(2);
+  fill(state, alice, (category) => (category === 'kniffel' ? 50 : 0));
+  fill(state, bob);
+  const finished = state.log.at(-1);
+  finished.snap.finishedAt = 1_000;
+  applyAction(state, bob.token, { type: 'enter', category: 'chance', value: 20, overwrite: true });
+  const entries = state.log.length;
+
+  restore(state, alice.token, finished);
+  assert.equal(state.finishedAt, 1_000, 'the history keeps the original date');
+  assert.equal(state.log.length, entries + 1, 'only the restore itself is logged');
+  assert.equal(state.status, 'finished');
+  assert.deepEqual(state.results.map((r) => [r.name, r.total, r.place]), [['Alice', 50, 1], ['Bob', 0, 2]]);
+});
+
+test('a restored Kniffel bonus needs a scored Kniffel', () => {
+  const { state, players: [alice] } = manualGame();
+  applyAction(state, alice.token, { type: 'enter', category: 'kniffel', value: 50 });
+  applyAction(state, alice.token, { type: 'extraBonus' });
+  const withKniffel = state.log.at(-1);
+  applyAction(state, alice.token, { type: 'enter', category: 'kniffel', value: 0, overwrite: true });
+  const legacy = state.log.at(-1);
+  // Snapshots from before the bonus reset kept the count of the corrected Kniffel.
+  legacy.snap.players[0].extraYahtzees = 1;
+
+  restore(state, alice.token, legacy);
+  assert.equal(alice.extraYahtzees, 0);
+  restore(state, alice.token, withKniffel);
+  assert.equal(alice.extraYahtzees, 1);
+});

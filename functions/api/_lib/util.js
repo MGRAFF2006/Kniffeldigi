@@ -3,12 +3,29 @@
 export function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers },
   });
 }
 
 export function apiError(message, status = 400) {
   return json({ error: message }, status);
+}
+
+/** Fehler mit HTTP-Status, den die Middleware als JSON-Antwort ausgibt. */
+export class RequestError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Liest den Request-Body; nur ein JSON-Objekt ist gültig, sonst 400. */
+export async function readJson(request) {
+  const body = await request.json().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new RequestError('Der Request muss ein gültiges JSON-Objekt enthalten.');
+  }
+  return body;
 }
 
 export function randomToken(bytes = 24) {

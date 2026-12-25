@@ -1,4 +1,4 @@
-import { SESSION_TTL_MS, apiError, hashPassword, json, randomToken } from '../_lib/util.js';
+import { SESSION_TTL_MS, apiError, hashPassword, json, randomToken, readJson } from '../_lib/util.js';
 import { clientIp, releaseAttempts, reserveAttempt, rule, tooManyAttempts } from '../_lib/throttle.js';
 
 // Unbekannte Benutzer werden trotzdem gehasht, damit die Antwortzeit nicht
@@ -6,7 +6,7 @@ import { clientIp, releaseAttempts, reserveAttempt, rule, tooManyAttempts } from
 const DUMMY_SALT = '00000000000000000000000000000000';
 
 export async function onRequestPost({ request, env }) {
-  const body = await request.json().catch(() => ({}));
+  const body = await readJson(request);
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
 

@@ -1,0 +1,551 @@
+// Browser-Smoke-Test: echter Chromium gegen einen selbst gestarteten `wrangler dev`
+// mit leerer, temporärer D1-Datenbank. Prüft den Hauptablauf eines analogen
+// Kniffel-Abends aus Sicht zweier Spieler und eines Zuschauers.
+//
+// Ausführen: npm run test:browser
+// Einmalig vorher: npx playwright install --only-shell chromium
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { rmSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, test } from 'node:test';
+import { chromium } from 'playwright';
+
+// Polling läuft alle 1,5 s; ein Update beim anderen Spieler braucht also höchstens
+// zwei Intervalle. Großzügig genug für langsame Runner, ohne echte Hänger zu verstecken.
+const UPDATE_TIMEOUT = 8000;
+const SERVER_START_TIMEOUT = 60_000;
+
+let server;
+let base;
+let browser;
+const browserErrors = [];
+
+async function startServer() {
+  const dir = await mkdtemp(join(tmpdir(), 'wuerfelblock-browser-'));
+  const log = [];
+  // Eigene Prozessgruppe, damit beim Aufräumen auch workerd sicher mit beendet wird.
+  const proc = spawn(
+    process.execPath,
+    [
+      'node_modules/wrangler/bin/wrangler.js', 'dev', '--local',
+      // Port 0: wrangler wählt selbst freie Ports und meldet den tatsächlichen in der Ready-Zeile.
+      // So kann kein anderer Server auf einem vorab gewählten Port den Test beantworten.
+      '--ip', '127.0.0.1', '--port', '0', '--inspector-port', '0',
+      '--persist-to', join(dir, 'state'), '--show-interactive-dev-session=false',
+    ],
+    { cwd: new URL('..', import.meta.url), detached: true, env: {
+      ...process.env,
+      WRANGLER_SEND_METRICS: 'false',
+      // Feste Log-Einstellungen, damit die Ready-Zeile immer und ohne Farbcodes erscheint.
+      WRANGLER_LOG: 'info',
+      FORCE_COLOR: '0',
+      NO_COLOR: '1',
+    } }
+  );
+  proc.stdout.on('data', (chunk) => log.push(chunk));
+  proc.stderr.on('data', (chunk) => log.push(chunk));
+  const exited = new Promise((resolve) => proc.once('exit', resolve));
+  const handle = { proc, dir, exited, log: () => Buffer.concat(log).toString() };
+  server = handle;
+
+  // Bereit ist nur der hier gestartete Prozess, wenn er selbst "Ready on <URL>" meldet.
+  // Kein HTTP-Probe: ein geerbter Proxy (z. B. NODE_USE_ENV_PROXY) könnte ihn umleiten.
+  const deadline = Date.now() + SERVER_START_TIMEOUT;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) throw new Error(`wrangler dev beendet (Code ${proc.exitCode}):\n${handle.log()}`);
+    const ready = handle.log().match(/Ready on (http:\/\/127\.0\.0\.1:\d+)/);
+    if (ready) return ready[1];
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`wrangler dev nach ${SERVER_START_TIMEOUT / 1000} s nicht bereit:\n${handle.log()}`);
+}
+
+function killServerGroup(signal) {
+  try {
+    process.kill(-server.proc.pid, signal);
+  } catch {
+    /* Prozessgruppe existiert nicht mehr */
+  }
+}
+
+async function stopServer() {
+  if (!server) return;
+  if (server.proc.exitCode === null && server.proc.signalCode === null) {
+    killServerGroup('SIGTERM');
+    const timer = setTimeout(() => killServerGroup('SIGKILL'), 5000);
+    await server.exited;
+    clearTimeout(timer);
+  }
+  await rm(server.dir, { recursive: true, force: true });
+  server = null;
+}
+
+// Letzte Absicherung, falls der Test-Prozess abbricht, bevor `after` läuft
+// (der Server liegt in eigener Prozessgruppe und bekommt Strg+C sonst nicht mit).
+process.on('exit', () => {
+  if (!server) return;
+  killServerGroup('SIGKILL');
+  rmSync(server.dir, { recursive: true, force: true });
+});
+process.once('SIGINT', () => process.exit(130));
+process.once('SIGTERM', () => process.exit(143));
+
+const PHONE = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
+
+async function newPlayer(label, device = { viewport: { width: 1280, height: 900 } }) {
+  const context = await browser.newContext(device);
+  // Nur Google Fonts leer beantworten: Der Test bleibt offline-fähig und ein langsamer
+  // CDN-Abruf kann ihn nicht ausbremsen. Alles andere läuft ungefiltert, damit Fehler
+  // bei weiteren Ressourcen als console.error sichtbar bleiben.
+  const fontHosts = new Set(['fonts.googleapis.com', 'fonts.gstatic.com']);
+  await context.route((url) => fontHosts.has(url.hostname), (route) =>
+    route.fulfill({ status: 200, contentType: 'text/css', body: '' })
+  );
+  await context.addInitScript({ content: `window.readCell = ${readCell.toString()};` });
+  const page = await context.newPage();
+  // Fehlende Elemente sollen schnell und mit klarer Meldung scheitern, nicht nach 30 s.
+  page.setDefaultTimeout(UPDATE_TIMEOUT);
+  page.setDefaultNavigationTimeout(30_000);
+  page.on('pageerror', (err) => browserErrors.push(`[${label}] pageerror: ${err.message}`));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') browserErrors.push(`[${label}] console.error: ${msg.text()}`);
+  });
+  return page;
+}
+
+function codeFromUrl(page) {
+  const match = new URL(page.url()).hash.match(/^#\/game\/([A-Z0-9]+)$/);
+  assert.ok(match, `Keine Spiel-URL: ${page.url()}`);
+  return match[1];
+}
+
+async function createGame(page, name, mode = 'kniffel') {
+  await page.goto(`${base}/#/`);
+  await page.click(`.mode-card[data-mode="${mode}"]`);
+  await page.fill('#create-name', name);
+  await page.click('#btn-create');
+  await page.waitForSelector('td.val.pick.manual');
+  return codeFromUrl(page);
+}
+
+async function joinGame(page, code, name) {
+  await page.goto(`${base}/#/`);
+  await page.fill('#join-code', code);
+  await page.fill('#join-name', name);
+  await page.click('#btn-join');
+  await page.waitForSelector('td.val.pick.manual');
+  assert.equal(codeFromUrl(page), code, 'Beitritt landet im richtigen Spiel');
+}
+
+/** Eigenes Feld über den Eingabe-Dialog füllen; wartet auf die gespeicherte Antwort. */
+async function enter(page, cat, value) {
+  await page.click(`td.val.pick.manual[data-cat="${cat}"]`);
+  await page.click(`#entry-modal .chip[data-value="${value}"]`);
+  await page.waitForSelector(`td.val.own-edit[data-cat="${cat}"][data-current="${value}"]`);
+}
+
+async function overwrite(page, cat, from, to) {
+  await page.click(`td.val.own-edit[data-cat="${cat}"][data-current="${from}"]`);
+  await page.click(`#entry-modal .chip[data-value="${to}"]`);
+  await page.waitForSelector(`td.val.own-edit[data-cat="${cat}"][data-current="${to}"]`);
+}
+
+async function clear(page, cat, from) {
+  await page.click(`td.val.own-edit[data-cat="${cat}"][data-current="${from}"]`);
+  await page.click('#entry-clear');
+  await page.waitForSelector(`td.val.pick.manual[data-cat="${cat}"]`);
+}
+
+/** Läuft im Browser (per addInitScript): liest die Zelle Spieler × Zeile so, wie sie angezeigt wird. */
+function readCell({ player, row }) {
+  const names = [...document.querySelectorAll('.scoresheet thead .player-name')].map((el) =>
+    el.textContent.replace(/ \(du\)$/, '')
+  );
+  const col = names.indexOf(player);
+  if (col < 0) return { error: `Spieler ${player} fehlt (Spalten: ${names.join(', ') || 'keine'})` };
+  const tr = [...document.querySelectorAll('.scoresheet tbody tr')].find(
+    (r) => r.querySelector('.catname')?.textContent === row
+  );
+  if (!tr) return { error: `Zeile ${row} fehlt` };
+  const cell = tr.querySelectorAll('td.val')[col];
+  // Nur der erste Textknoten zählt: Summenzellen können noch ±50-Knöpfe enthalten.
+  const text = cell.classList.contains('pick') ? '' : (cell.firstChild?.textContent ?? '').trim();
+  return { text };
+}
+
+/**
+ * Wartet, bis der angezeigte Block die erwarteten Werte zeigt (z. B. nach dem
+ * nächsten Poll). `expected` ordnet "Spieler/Zeile" dem angezeigten Text zu; '' = leer.
+ */
+async function expectSheet(page, label, expected) {
+  const checks = Object.entries(expected).map(([key, want]) => {
+    const [player, row] = key.split('/');
+    return { player, row, want: String(want) };
+  });
+  try {
+    await page.waitForFunction(
+      (checks) => checks.every((c) => window.readCell(c).text === c.want),
+      checks,
+      { timeout: UPDATE_TIMEOUT }
+    );
+  } catch {
+    const actual = await page.evaluate(
+      (checks) => checks.map((c) => ({ ...c, got: window.readCell(c) })),
+      checks
+    );
+    const diff = actual
+      .filter((c) => c.got.text !== c.want)
+      .map((c) => `${c.player}/${c.row}: erwartet "${c.want}", angezeigt ${c.got.error ?? `"${c.got.text}"`}`)
+      .join('; ');
+    assert.fail(`[${label}] Block zeigt nach ${UPDATE_TIMEOUT / 1000} s nicht den erwarteten Stand: ${diff}`);
+  }
+}
+
+async function expectShownGame(page, label, code, heading) {
+  await page.waitForFunction(
+    ({ code }) => document.querySelector('.codebadge .code')?.textContent === code,
+    { code },
+    { timeout: UPDATE_TIMEOUT }
+  ).catch(() => {});
+  const shown = await page.evaluate(() => ({
+    code: document.querySelector('.codebadge .code')?.textContent,
+    heading: document.querySelector('.game-top h1')?.textContent.trim(),
+  }));
+  assert.equal(shown.code, code, `[${label}] zeigt den Spielcode des falschen Spiels`);
+  assert.match(shown.heading, heading, `[${label}] Überschrift passt nicht zum Spiel`);
+}
+
+/** Wartet auf zwei weitere abgeschlossene Polls dieses Spiels. */
+async function waitForPolls(page, code, count = 2) {
+  for (let i = 0; i < count; i++) {
+    await page.waitForResponse((res) => res.url().includes(`/api/games/${code}/state?since=`), { timeout: UPDATE_TIMEOUT });
+  }
+}
+
+before(async () => {
+  base = await startServer();
+  browser = await chromium.launch();
+});
+
+after(async () => {
+  await browser?.close();
+  await stopServer();
+});
+
+test('analoger Kniffel-Abend: zwei Spieler, Korrektur, Zuschauer, Spielwechsel', { timeout: 90_000 }, async () => {
+  const melanie = await newPlayer('Melanie');
+  const peter = await newPlayer('Peter');
+
+  // Spiel anlegen und mit Code beitreten (getrennte Browser-Kontexte = getrennte Geräte).
+  const code = await createGame(melanie, 'Melanie');
+  await joinGame(peter, code, 'Peter');
+  await expectSheet(melanie, 'Melanie sieht Peters Beitritt', { 'Peter/Endsumme': '0' });
+
+  // Beide tragen ein; der jeweils andere sieht es per Polling samt Summen.
+  await enter(peter, 'ones', 3);
+  await enter(melanie, 'twos', 4);
+  await expectSheet(melanie, 'Melanie sieht Peters Eintrag', {
+    'Peter/Einser': 3, 'Peter/Summe oben': 3, 'Peter/Endsumme': 3, 'Melanie/Zweier': 4, 'Melanie/Endsumme': 4,
+  });
+  await expectSheet(peter, 'Peter sieht Melanies Eintrag', {
+    'Melanie/Zweier': 4, 'Melanie/Summe oben': 4, 'Melanie/Endsumme': 4, 'Peter/Einser': 3,
+  });
+
+  // Korrektur: überschreiben und Feld wieder leeren; Peter sieht beides.
+  await overwrite(melanie, 'twos', 4, 8);
+  await expectSheet(peter, 'Peter sieht Melanies Korrektur', { 'Melanie/Zweier': 8, 'Melanie/Endsumme': 8 });
+  await clear(melanie, 'twos', 8);
+  await expectSheet(peter, 'Peter sieht geleertes Feld', { 'Melanie/Zweier': '', 'Melanie/Endsumme': 0 });
+  // Unterer Teil, damit Endsumme ≠ Summe oben und beide Summen getrennt geprüft werden.
+  await enter(melanie, 'fullHouse', 25);
+
+  // Zuschauer: sieht den Stand ohne Eingabefelder und bekommt neue Einträge per Polling.
+  const watcher = await newPlayer('Zuschauer');
+  await watcher.goto(`${base}/#/watch/${code}`);
+  await expectShownGame(watcher, 'Zuschauer', code, /Zuschauermodus/);
+  await expectSheet(watcher, 'Zuschauer sieht den Spielstand', {
+    'Melanie/Full House': 25, 'Melanie/Zweier': '', 'Melanie/Summe oben': 0, 'Melanie/Summe unterer Teil': 25,
+    'Melanie/Endsumme': 25, 'Peter/Einser': 3, 'Peter/Endsumme': 3,
+  });
+  assert.equal(await watcher.locator('td.val.pick, td.val.own-edit').count(), 0, 'Zuschauer kann nichts eintragen');
+  await enter(peter, 'sixes', 18);
+  await expectSheet(watcher, 'Zuschauer sieht neuen Eintrag', { 'Peter/Sechser': 18, 'Peter/Endsumme': 21 });
+
+  // Spielwechsel: Melanie legt ein zweites Spiel an. Während sie dort ist, ändert Peter
+  // das erste Spiel – das darf nicht in Melanies Ansicht des zweiten Spiels auftauchen.
+  const secondCode = await createGame(melanie, 'Melanie', 'yatzy');
+  assert.notEqual(secondCode, code, 'Zweites Spiel hat eigenen Code');
+  await melanie.goto(`${base}/#/game/${code}`);
+  await expectShownGame(melanie, 'Melanie zurück im ersten Spiel', code, /^Kniffel/);
+  await expectSheet(melanie, 'Melanie sieht erstes Spiel', { 'Peter/Sechser': 18, 'Melanie/Full House': 25 });
+  await melanie.goto(`${base}/#/game/${secondCode}`);
+  await expectShownGame(melanie, 'Melanie im zweiten Spiel', secondCode, /^Yatzy/);
+  await enter(peter, 'fives', 15);
+  await waitForPolls(melanie, secondCode);
+  await expectShownGame(melanie, 'Melanie bleibt im zweiten Spiel', secondCode, /^Yatzy/);
+  const columns = await melanie.locator('.scoresheet thead .player-name').allTextContents();
+  assert.deepEqual(columns, ['Melanie (du)'], 'Zweites Spiel zeigt nur seine eigenen Spieler');
+  await expectSheet(melanie, 'Zweites Spiel ist leer', { 'Melanie/Endsumme': 0 });
+
+  // Zurück (Browser-Verlauf) zeigt wieder das erste Spiel mit Peters neuem Eintrag.
+  await melanie.goBack();
+  await expectShownGame(melanie, 'Melanie per Zurück im ersten Spiel', code, /^Kniffel/);
+  await expectSheet(melanie, 'Erstes Spiel aktuell', { 'Peter/Fünfer': 15, 'Peter/Endsumme': 36 });
+
+  assert.deepEqual(browserErrors, [], `Browserfehler:\n${browserErrors.join('\n')}`);
+});
+
+test('Einladung am Handy: beitreten, Code korrigieren, Zuschauer-Link', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  await host.context().grantPermissions(['clipboard-write', 'clipboard-read'], { origin: base });
+  const code = await createGame(host, 'Gastgeber');
+  const copied = async (button, notice) => {
+    await host.click(button);
+    await host.getByText(notice).waitFor();
+    return host.evaluate(() => navigator.clipboard.readText());
+  };
+  const invitation = await copied('#btn-copylink', 'Einladungslink kopiert!');
+  const watch = await copied('#btn-copywatch', 'Zuschauer-Link kopiert!');
+
+  // Neues Handy: Der Code steht schon da, zum Mitspielen fehlt nur der Name.
+  const guest = await newPlayer('Gast', PHONE);
+  await guest.goto(invitation);
+  const codeInput = guest.locator('#join-code');
+  await codeInput.waitFor();
+  assert.equal(await codeInput.inputValue(), code);
+  await guest.fill('#join-name', 'Gast');
+
+  // Zu kurzer und unbekannter Code: Meldung, und die Eingaben bleiben stehen.
+  await codeInput.fill(code.slice(0, 4));
+  await guest.click('#btn-join');
+  await guest.getByText('Bitte gib den 5-stelligen Spielcode ein.').waitFor();
+  await codeInput.fill('00000');
+  await guest.click('#btn-join');
+  await guest.getByText('Kein Spiel mit diesem Code gefunden.').waitFor();
+  assert.equal(await guest.inputValue('#join-name'), 'Gast');
+
+  await codeInput.fill(code.toLowerCase());
+  await guest.click('#btn-join');
+  await enter(guest, 'ones', 3);
+  // Derselbe Link führt danach zurück auf den eigenen Bogen.
+  await guest.reload();
+  await guest.waitForSelector('td.val.own-edit[data-cat="ones"][data-current="3"]');
+  await expectSheet(host, 'Gastgeber sieht den Gast', { 'Gast/Einser': 3 });
+
+  // Der Zuschauer-Link ist auch auf dem Gerät eines Mitspielers schreibgeschützt.
+  await host.goto(watch);
+  await expectShownGame(host, 'Zuschauer-Link', code, /Zuschauermodus/);
+  assert.equal(await host.locator('td.val.pick, td.val.own-edit, #btn-reset').count(), 0);
+
+  // Verstümmelte Links: korrigierbare Eingabe statt Fehlerseite oder falschem Spiel.
+  for (const broken of [code.slice(0, 4), `${code}!X`]) {
+    await guest.goto(`${base}/#/game/${broken}`);
+    await guest.waitForFunction((value) => document.querySelector('#join-code')?.value === value, broken);
+    await guest.getByText('Bitte gib den 5-stelligen Spielcode ein.').waitFor();
+  }
+
+  // Der Platz auf diesem Gerät wurde aufgegeben: Der Link lädt wieder zum Beitreten ein.
+  await guest.evaluate(async (code) => {
+    const headers = { 'Content-Type': 'application/json', 'X-Player-Token': localStorage.getItem(`wb_player_${code}`) };
+    await fetch(`/api/games/${code}/action`, { method: 'POST', headers, body: '{"type":"leave"}' });
+  }, code);
+  await guest.goto(invitation);
+  await guest.fill('#join-name', 'Gast');
+  await guest.click('#btn-join');
+  await guest.waitForSelector('td.val.pick.manual[data-cat="ones"]');
+
+  // Der unbekannte Code oben erzeugt genau diese eine Konsolenmeldung.
+  const unexpected = browserErrors.filter((error) => !error.includes('status of 404'));
+  assert.deepEqual(unexpected, [], `Browserfehler:\n${unexpected.join('\n')}`);
+});
+
+test('Verbindungsabbruch: Eintrag und Beitritt gehen nicht verloren', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  const code = await createGame(host, 'Gastgeber');
+  const guest = await newPlayer('Gast', PHONE);
+  const status = (text) => guest.locator('#game-status', { hasText: text }).waitFor();
+  const error = 'Keine Verbindung zum Server.';
+  // Der Server verarbeitet die nächste passende Anfrage, aber die Antwort kommt nie an.
+  const loseNextResponse = (path) => guest.route(`**/api/games/${code}/${path}`, async (route) => {
+    await route.fetch();
+    await route.abort();
+  }, { times: 1 });
+
+  // Der Server legt den Platz an, das Handy erfährt davon nichts. Erneutes Antippen findet ihn wieder.
+  await guest.goto(`${base}/#/game/${code}`);
+  await guest.fill('#join-name', 'Gast');
+  await loseNextResponse('join');
+  await guest.click('#btn-join');
+  await guest.locator('#join-error', { hasText: error }).waitFor();
+  await guest.fill('#join-name', 'Gaston');
+  await guest.click('#btn-join');
+  await guest.waitForSelector('td.val.pick.manual');
+  await guest.getByText('Du bist schon als „Gast“ dabei.').waitFor();
+  assert.deepEqual(await guest.locator('.scoresheet thead .player-name').allTextContents(), ['Gast (du)', 'Gastgeber']);
+
+  // Offline: sichtbar getrennt, und der Dialog behält die Eingabe bis zum erneuten Versuch.
+  await guest.context().setOffline(true);
+  await status('Keine Verbindung');
+  await guest.click('td.val.pick.manual[data-cat="chance"]');
+  await guest.fill('#entry-value', '23');
+  await guest.click('#entry-submit');
+  await guest.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  assert.equal(await guest.inputValue('#entry-value'), '23');
+  await guest.context().setOffline(false);
+  await status('● Live');
+  await guest.click('#entry-submit');
+  await guest.waitForSelector('td.val.own-edit[data-cat="chance"][data-current="23"]');
+  assert.equal(await guest.locator('#entry-modal').count(), 0);
+
+  // Gespeichert, aber ohne Antwort: Der nächste Abruf bestätigt den Eintrag und schließt den Dialog.
+  await loseNextResponse('action');
+  await guest.click('td.val.pick.manual[data-cat="fullHouse"]');
+  await guest.click('#entry-modal .chip[data-value="25"]');
+  await guest.waitForSelector('td.val.own-edit[data-cat="fullHouse"][data-current="25"]');
+  await guest.locator('#entry-modal').waitFor({ state: 'detached' });
+  await expectSheet(host, 'Gastgeber sieht beide Einträge einmal', { 'Gast/Chance': 23, 'Gast/Endsumme': 48 });
+
+  // Ein Bonus, dessen Antwort verloren ging, zählt beim zweiten Antippen nicht noch einmal.
+  await enter(guest, 'kniffel', 50);
+  guest.on('dialog', (dialog) => dialog.accept());
+  await guest.route('**/state?**', (route) => route.abort());
+  await loseNextResponse('action');
+  await guest.click('[data-extra-bonus]');
+  await guest.getByText(error).waitFor();
+  await guest.click('[data-extra-bonus]');
+  await guest.getByText('Der Wert wurde inzwischen geändert.').waitFor();
+  await guest.unroute('**/state?**');
+  await expectSheet(guest, 'Gast sieht einen Bonus', { 'Gast/Endsumme': 148 });
+
+  // Zeigt der Abruf den Bonus, bevor die Anfrage scheitert, meldet die App ihn als gespeichert.
+  await guest.route('**/action', async (route) => {
+    await route.fetch();
+    await expectSheet(guest, 'Gast sieht den zweiten Bonus', { 'Gast/Endsumme': 198 });
+    await route.abort();
+  }, { times: 1 });
+  await guest.click('[data-extra-bonus]');
+  const saved = guest.getByText('Die Änderung am Kniffel-Bonus ist gespeichert.');
+  await saved.waitFor();
+
+  // Dasselbe beim Zurücknehmen, wenn der Abruf erst nach dem Fehler kommt.
+  await guest.route('**/state?**', (route) => route.abort());
+  await loseNextResponse('action');
+  await guest.click('[data-extra-bonus-minus]');
+  await guest.getByText(error).waitFor();
+  await guest.unroute('**/state?**');
+  await saved.waitFor();
+  await expectSheet(guest, 'Gast sieht einen Bonus weniger', { 'Gast/Endsumme': 148 });
+});
+
+test('Eingabe-Dialog: verschobene Spalten und fremde Korrekturen treffen nie das falsche Feld', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  await host.goto(`${base}/#/`);
+  await host.click('.mode-card[data-mode="kniffel"]');
+  await host.fill('#create-name', 'Gastgeber');
+  await host.check('#create-host-paper');
+  await host.click('#btn-create');
+  await host.waitForSelector('td.val.pick.manual');
+  const code = codeFromUrl(host);
+  const api = async (path, data, token) => {
+    const res = await host.request.post(`${base}/api/games/${code}/${path}`, { data, headers: token ? { 'X-Player-Token': token } : {} });
+    assert.equal(res.status(), 200);
+    return res.json();
+  };
+  const bea = await api('join', { name: 'Bea' });
+  const cem = await api('join', { name: 'Cem' });
+  const dora = await api('join', { name: 'Dora' });
+  const cell = (player, cat) => `td.val.pick.manual[data-player="${player}"][data-cat="${cat}"]`;
+  await host.waitForSelector(cell(3, 'fullHouse'));
+
+  // Eintrag für Cem scheitert; Bea geht, dadurch rückt Dora an Cems alte Stelle.
+  await host.route('**/action', (route) => route.abort(), { times: 1 });
+  await host.click(cell(2, 'fullHouse'));
+  await host.click('#entry-modal .chip[data-value="25"]');
+  await host.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  await api('action', { type: 'leave' }, bea.playerToken);
+  await host.waitForSelector(cell(3, 'fullHouse'), { state: 'detached' });
+  await host.click('#entry-modal .chip[data-value="25"]');
+  await host.locator('#entry-modal').waitFor({ state: 'detached' });
+  await expectSheet(host, 'Gastgeber', { 'Cem/Full House': 25, 'Dora/Full House': '' });
+
+  // Cem trägt selbst ein, während der Dialog des Gastgebers noch offen ist: der neuere Wert bleibt.
+  await host.route('**/action', (route) => route.abort(), { times: 1 });
+  await host.click(cell(1, 'smallStraight'));
+  await host.click('#entry-modal .chip[data-value="30"]');
+  await host.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  await api('action', { type: 'enter', category: 'smallStraight', value: 0 }, cem.playerToken);
+  await host.getByText('wurde inzwischen geändert: 0 Punkte').waitFor();
+  assert.equal(await host.locator('#entry-modal').count(), 0);
+
+  // Ebenso, wenn der Gastgeber Cems Korrektur beim erneuten Senden noch gar nicht gesehen hat.
+  const enterOnes = (value) => api('action', { type: 'enter', category: 'ones', value, overwrite: true }, cem.playerToken);
+  await enterOnes(1);
+  await host.click('td.val.own-edit[data-player="1"][data-cat="ones"][data-current="1"]');
+  await host.route('**/state?**', (route) => route.abort());
+  await host.route('**/action', async (route) => { await route.fetch(); await route.abort(); }, { times: 1 });
+  await host.click('#entry-modal .chip[data-value="2"]');
+  await host.locator('#entry-error', { hasText: 'Noch nicht gespeichert' }).waitFor();
+  await enterOnes(3);
+  await host.click('#entry-modal .chip[data-value="2"]');
+  await host.locator('#entry-error', { hasText: 'inzwischen geändert' }).waitFor();
+  await host.unroute('**/state?**');
+  await host.getByText('wurde inzwischen geändert: 3 Punkte').waitFor();
+  await expectSheet(host, 'Gastgeber', { 'Cem/Einser': 3 });
+
+  // Verlässt die gemeinte Person das Spiel, schließt der Dialog.
+  await host.click(cell(1, 'largeStraight'));
+  await api('action', { type: 'leave' }, cem.playerToken);
+  await host.getByText('Cem ist nicht mehr im Spiel.').waitFor();
+  assert.equal(await host.locator('#entry-modal').count(), 0);
+
+  // Dora korrigiert, bevor die Antwort beim Gastgeber ankommt: Der Dialog schließt, Doras Wert bleibt.
+  await host.route('**/action', async (route) => {
+    const response = await route.fetch();
+    await api('action', { type: 'enter', category: 'chance', value: 22, overwrite: true }, dora.playerToken);
+    await expectSheet(host, 'Gastgeber', { 'Dora/Chance': 22 });
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await host.click(cell(1, 'chance'));
+  await host.fill('#entry-value', '20');
+  await host.click('#entry-submit');
+  await host.locator('#entry-modal').waitFor({ state: 'detached' });
+  await expectSheet(host, 'Gastgeber', { 'Dora/Chance': 22 });
+});
+
+test('Papierblock: Updates anderer Spieler lassen Tabellenposition und Eingabe stehen', { timeout: 90_000 }, async () => {
+  const host = await newPlayer('Gastgeber', PHONE);
+  await host.goto(`${base}/#/`);
+  await host.click('#create-host-paper');
+  await host.fill('#create-name', 'Gastgeber');
+  await host.click('#btn-create');
+  await host.waitForSelector('#seat-name');
+  const addSeat = async (name) => {
+    await host.fill('#seat-name', name);
+    await host.click('#btn-add-seat');
+  };
+  for (const name of ['Anna', 'Bernd', 'Clara']) {
+    await addSeat(name);
+    await host.locator('.player-list', { hasText: name }).waitFor();
+    assert.equal(await host.inputValue('#seat-name'), '', 'Feld ist nach dem Hinzufügen leer');
+  }
+  await addSeat('Anna');
+  await host.getByText('Dieser Name ist in diesem Spiel schon vergeben.').waitFor();
+  assert.equal(await host.inputValue('#seat-name'), 'Anna', 'abgelehnter Name bleibt zum Korrigieren stehen');
+
+  const guest = await newPlayer('Gast', PHONE);
+  await joinGame(guest, codeFromUrl(host), 'Gast');
+  await expectSheet(host, 'Gastgeber sieht den Beitritt', { 'Gast/Endsumme': 0 });
+  await host.fill('#seat-name', 'Dis');
+  await host.locator('#seat-name').evaluate((el) => el.setSelectionRange(1, 1));
+  const scroll = () => host.locator('.score-wrap').evaluate((el) => el.scrollLeft);
+  await host.locator('.score-wrap').evaluate((el) => { el.scrollLeft = 120; });
+  await enter(guest, 'ones', 3);
+  await expectSheet(host, 'Gastgeber sieht den Eintrag', { 'Gast/Einser': 3 });
+  assert.equal(await scroll(), 120);
+  await host.keyboard.type('or');
+  assert.equal(await host.inputValue('#seat-name'), 'Doris');
+});

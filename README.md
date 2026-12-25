@@ -13,7 +13,7 @@ Vanilla JavaScript im Browser, ein **Cloudflare Worker** für die API und **D1**
 ## Eine Runde spielen
 
 1. Spiel erstellen und **Kniffel** oder **Yatzy** auswählen.
-2. Den Spielcode mit den Mitspielern teilen.
+2. Den fünfstelligen Spielcode oder den Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
 3. Mit echten Würfeln spielen und die Punkte auf dem eigenen Bogen eintragen.
 
 Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
@@ -29,6 +29,8 @@ Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
 
 Live-Updates verwenden leichtgewichtiges Polling. Hat sich seit der letzten Version nichts geändert, antwortet die API mit `204`; WebSockets sind dafür nicht nötig.
 
+Reißt die Verbindung ab, zeigt der Block **Keine Verbindung** statt **Live**. Ein Eintrag bleibt im Dialog, bis der Server ihn bestätigt hat, und ein wiederholter Beitritt bekommt denselben Platz.
+
 ## Lokal starten
 
 Voraussetzung: Node.js mit npm.
@@ -42,17 +44,29 @@ npm run dev
 
 Öffne <http://localhost:8788>. Die lokale D1-Datenbank wird automatisch angelegt.
 
-In einem zweiten Terminal, während der Dev-Server läuft:
+Tests:
 
 ```bash
-npm test
+npm test             # Regeln, Protokoll, Persistenz und API; startet einen eigenen Testserver
+npm run test:unit    # Nur Regel-, Protokoll- und Persistenztests, ohne Server
+npm run check:deploy # Worker-Bundle prüfen, ohne Deployment
 ```
 
-Das führt die Regeltests und den API-End-to-End-Test aus. Nur die Regeltests:
+Die Tests brauchen Node.js 22.13+ (`node:sqlite`), Bash und curl. Der API-Test startet einen
+Server auf Port `18788` mit einer temporären D1-Datenbank; die Entwicklungsdaten bleiben unberührt.
+Bei belegtem Port: `TEST_PORT=18789 npm run test:api`. Gegen einen schon laufenden Server:
+`BASE=http://localhost:8788 node tests/api.test.mjs`.
+
+### Browser-Test
+
+Ein Smoke-Test spielt einen analogen Kniffel-Abend in headless Chromium durch: Spiel anlegen, zweiter Spieler tritt per Code bei, beide tragen ein, Korrektur (überschreiben und leeren), Zuschauer-Ansicht und Wechsel zwischen zwei Spielen. Er startet dafür selbst einen `wrangler dev` auf einem freien Port mit einer leeren, temporären Datenbank; ein laufender `npm run dev` stört nicht. Einmalig den Browser installieren, dann ausführen:
 
 ```bash
-node tests/rules.test.mjs
+npx playwright install --only-shell chromium   # unter Linux ggf. mit --with-deps
+npm run test:browser
 ```
+
+Der Test schlägt fehl, wenn der Block nicht den erwarteten Stand zeigt oder im Browser ein Fehler (`pageerror`, `console.error`) auftritt. In der CI läuft er nach dem API-Test.
 
 ## Auf Cloudflare deployen
 
@@ -62,7 +76,7 @@ node tests/rules.test.mjs
 
 Das Datenbankschema wird beim ersten API-Request angelegt. Alternativ kann es vorab mit `npx wrangler d1 execute wuerfelblock-db --remote --file=schema.sql` erstellt werden.
 
-Für automatische Deployments das Repository über die Git-Integration im Cloudflare-Dashboard mit einem Worker verbinden: kein Build-Kommando, Deploy-Kommando `npx wrangler deploy`.
+Für automatische Deployments das Repository über die Git-Integration im Cloudflare-Dashboard mit einem Worker verbinden: kein Build-Kommando, Deploy-Kommando `npx wrangler deploy`. Workers Builds baut dabei auch andere Branches. Damit sie nicht in der Produktion landen, bricht `scripts/check-deploy-branch.mjs` das Deployment überall außer auf `main` ab; der Cloudflare-Check eines Pull Requests ist deshalb rot. Wer die Builds für andere Branches in den Worker-Einstellungen abschaltet, bekommt auch keinen roten Check.
 
 Die Handler unter `functions/api/` bleiben mit Pages Functions kompatibel. Bei einer Bereitstellung als Cloudflare Pages muss das D1-Binding `DB` in den Projekteinstellungen gesetzt werden; das Ausgabeverzeichnis ist `public`.
 
@@ -97,8 +111,9 @@ Die IP kommt aus dem Header `CF-Connecting-IP`. Die Cloudflare-Edge setzt ihn be
 | `functions/api/_lib/schema.js` | D1-Schema und Bootstrap beim ersten Request |
 | `functions/api/_lib/throttle.js` | Versuchslimits für Login, Passwortänderung und Registrierung |
 | `src/worker.js` | Worker-Einstiegspunkt und API-Routing |
+| `scripts/check-deploy-branch.mjs` | Verhindert Deployments von anderen Branches als `main` |
 | `schema.sql` | D1-Schema |
-| `tests/` | Regeltests, API-Test und Screenshot-Skript |
+| `tests/` | Regeltests, API-Test, Browser-Test und Screenshot-Skript |
 
 ## Kniffel und Yatzy im Vergleich
 
