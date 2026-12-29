@@ -1,5 +1,5 @@
 import { apiError, bearerToken, getUser, hashPassword, json, randomToken, readJson } from '../_lib/util.js';
-import { releaseAttempts, reserveAttempt, rule, tooManyAttempts } from '../_lib/throttle.js';
+import { limitFailures, rule, tooManyAttempts } from '../_lib/throttle.js';
 
 export async function onRequestPost({ request, env }) {
   const user = await getUser(env, request);
@@ -12,14 +12,12 @@ export async function onRequestPost({ request, env }) {
 
   // Fehlversuche beim aktuellen Passwort begrenzen (z. B. bei einer gekaperten Sitzung).
   const userRule = rule('passwordUser', user.id);
-  const attempt = await reserveAttempt(env, [userRule]);
-  if (attempt.retryAfter) return tooManyAttempts(attempt.retryAfter);
-
-  const row = await env.DB.prepare('SELECT pass_hash, salt FROM users WHERE id = ?').bind(user.id).first();
-  const oldHash = await hashPassword(oldPassword, row.salt);
-  if (oldHash !== row.pass_hash) return apiError('Das aktuelle Passwort ist falsch.', 401);
-
-  await releaseAttempts(env, attempt.ids, [userRule.bucket]);
+  const { retryAfter, result: correct } = await limitFailures(env, [userRule], userRule, async () => {
+    const row = await env.DB.prepare('SELECT pass_hash, salt FROM users WHERE id = ?').bind(user.id).first();
+    return (await hashPassword(oldPassword, row.salt)) === row.pass_hash;
+  });
+  if (retryAfter) return tooManyAttempts(retryAfter);
+  if (!correct) return apiError('Das aktuelle Passwort ist falsch.', 401);
 
   const salt = randomToken(16);
   const passHash = await hashPassword(newPassword, salt);

@@ -104,7 +104,7 @@ Die API zählt Anmelde- und Registrierungsversuche in der D1-Tabelle `auth_attem
 | Passwort ändern, falsches aktuelles Passwort pro Konto | 10 in 15 Minuten |
 | Registrierungsversuche pro IP | 60 pro Stunde |
 
-Die Grenzen pro IP lassen Platz für viele Leute an einem Anschluss, etwa bei einem Vereinsabend. Spiele anlegen, beitreten und eintragen ist nie begrenzt, und wer schon angemeldet ist, bleibt es.
+Die Grenzen pro IP lassen Platz für viele Leute an einem Anschluss, etwa bei einem Vereinsabend. Spiele anlegen, beitreten und eintragen ist nie begrenzt, und wer schon angemeldet ist, bleibt es. Auch ein richtiger Login belegt einen Platz, bis das Passwort geprüft ist; kurz vor der Grenze kann deshalb ein gleichzeitiger zweiter Login abgewiesen werden.
 
 IPv6-Adressen zählen pro /64-Netz, IPv4-gemappte IPv6-Adressen (`::ffff:1.2.3.4`) wie die IPv4-Adresse. Während einer Sperre gilt auch das richtige Passwort als gesperrt, damit die Sperre nichts verrät.
 
@@ -112,7 +112,7 @@ Ein erfolgreicher Login leert nur den Zähler für diesen Benutzernamen von dies
 
 Bleibendes Risiko: Wer von einer IP aus einen fremden Benutzernamen falsch eingibt, sperrt ihn nur für diese IP. Ein Angreifer mit vielen IPs kann einen Benutzernamen aber weiterhin für jeweils 15 Minuten sperren, solange er 100 Fehlversuche pro 15 Minuten aufrechterhält.
 
-Die IP kommt aus dem Header `CF-Connecting-IP`. Die Cloudflare-Edge setzt ihn bei jeder Anfrage an den Worker (auf `*.workers.dev` und eigenen Domains) und überschreibt dabei einen vom Client mitgeschickten Wert. Fehlt der Header oder ist er ungültig (nur außerhalb der Cloudflare-Edge möglich; `wrangler dev` setzt ohne Header `127.0.0.1`), entfallen die Limits pro IP; der strenge Login-Zähler gilt dann pro Benutzername allein, die Limits pro Konto gelten weiter. Die Werte stehen in `functions/api/_lib/throttle.js`.
+Die IP kommt aus dem Header `CF-Connecting-IP`. Die Cloudflare-Edge setzt ihn bei jeder Anfrage an den Worker (auf `*.workers.dev` und eigenen Domains) und überschreibt dabei einen vom Client mitgeschickten Wert. Fehlt der Header oder ist er ungültig (nur außerhalb der Cloudflare-Edge möglich; `wrangler dev` setzt ohne Header `127.0.0.1`), entfallen die Limits pro IP; der strenge Login-Zähler gilt dann pro Benutzername allein, die Limits pro Konto gelten weiter. Eigene Cloudflare-Regeln dürfen den Header nicht entfernen, und „Pseudo IPv4“ darf ihn nicht überschreiben, sonst greifen die Limits pro IP nicht wie beschrieben. Die Werte stehen in `functions/api/_lib/throttle.js`.
 
 ## Im Code
 
