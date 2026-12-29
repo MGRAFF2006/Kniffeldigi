@@ -6,11 +6,13 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 
+import { addPlayer, applyAction, createGame, loadGame, saveGame } from '../functions/api/_lib/game.js';
 import {
   DELETE_BATCH_SIZE,
   MAX_BATCHES_PER_RUN,
   runRetentionCleanup,
 } from '../functions/api/_lib/retention.js';
+import { restoreSql } from '../scripts/restore-games.mjs';
 
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 10, 24, 3, 17);
@@ -92,6 +94,8 @@ test('deletes only expired sessions and unfinished games idle for more than 90 d
   insertGame(db, 'unknown-status-91d', 'archived', NOW - 91 * DAY);
   insertGame(db, 'text-updated-at', 'playing', 'not-a-timestamp');
   insertGame(db, 'real-updated-at', 'lobby', 1.5);
+  insertGame(db, 'seconds-updated-at', 'playing', Math.floor(NOW / 1000));
+  insertGame(db, 'zero-updated-at', 'playing', 0);
 
   db.prepare(
     "INSERT INTO users (username, display_name, pass_hash, salt, created_at) VALUES ('anna', 'Anna', 'h', 's', ?)"
@@ -115,8 +119,10 @@ test('deletes only expired sessions and unfinished games idle for more than 90 d
     'playing-89d',
     'playing-90d',
     'real-updated-at',
+    'seconds-updated-at',
     'text-updated-at',
     'unknown-status-91d',
+    'zero-updated-at',
   ]);
   assert.deepEqual(column(db, 'SELECT username FROM users'), ['anna']);
   assert.deepEqual(column(db, 'SELECT game_code FROM game_results'), ['finished-91d', 'playing-91d']);
@@ -163,4 +169,50 @@ test('an integer beyond the Date range deletes nothing', async () => {
   await assert.rejects(runRetentionCleanup(env, 8_640_000_000_000_001), /Ungültiger Zeitpunkt/);
   assert.deepEqual(column(db, 'SELECT token FROM sessions'), ['valid']);
   assert.deepEqual(column(db, 'SELECT code FROM games'), ['FRESH']);
+});
+
+test('a save that started before the cleanup cannot overwrite a new game with the same code', async () => {
+  const { db, env } = freshEnv();
+  await runRetentionCleanup(env, NOW);
+  const old = await createGame(env, 'punkte', 'manual');
+  const { token } = addPlayer(old.state, 'Ada', null);
+  applyAction(old.state, token, { type: 'enter', category: 'r1', value: 5 });
+  await saveGame(env, old);
+  const inFlight = await loadGame(env, old.code);
+  applyAction(inFlight.state, token, { type: 'finish' });
+
+  db.exec('DELETE FROM games');
+  const fresh = await createGame(env, 'kniffel', 'manual');
+  addPlayer(fresh.state, 'Bo', null);
+  await saveGame(env, fresh);
+  db.prepare('UPDATE games SET code = ?, created_at = created_at + 1').run(old.code);
+
+  await assert.rejects(saveGame(env, inFlight, { syncResults: true }), (err) => err.status === 409);
+  assert.equal((await loadGame(env, old.code)).state.players[0].name, 'Bo');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM game_results').get().n, 0);
+});
+
+test('restores single games of any size and keeps them through the next cleanup', async () => {
+  const { db, env } = freshEnv();
+  await runRetentionCleanup(env, NOW);
+  insertGame(db, 'BIGGG', 'playing', NOW - 200 * DAY);
+  insertGame(db, 'OTHER', 'playing', NOW - 200 * DAY);
+  const state = JSON.stringify({ text: "O'Zoë 🎲 ".repeat(40_000) });
+  db.prepare("UPDATE games SET state = ? WHERE code = 'BIGGG'").run(state);
+  const before = db.prepare("SELECT * FROM games WHERE code = 'BIGGG'").get();
+  const quote = (v) => (typeof v === 'number' ? String(v) : `'${v.replaceAll("'", "''")}'`);
+  const schema = db.prepare("SELECT sql FROM sqlite_master WHERE name = 'games'").get().sql;
+  const dump = [schema, ...db.prepare('SELECT * FROM games').all()
+    .map((row) => `INSERT INTO "games" VALUES (${Object.values(row).map(quote).join(',')})`)].join(';\n');
+
+  await runRetentionCleanup(env, NOW);
+  assert.deepEqual(column(db, 'SELECT code FROM games'), []);
+  const sql = restoreSql(dump, ['BIGGG'], NOW);
+  for (const line of sql.trim().split('\n')) assert.ok(Buffer.byteLength(line) < 100_000, 'D1 allows 100 KB per statement');
+  db.exec(sql);
+  await runRetentionCleanup(env, NOW);
+  assert.deepEqual({ ...db.prepare('SELECT * FROM games').get() }, { ...before, updated_at: NOW });
+
+  assert.throws(() => db.exec(sql), /UNIQUE/, 'an existing game with this code is never overwritten');
+  assert.throws(() => restoreSql(dump, ['NOPE1'], NOW), /NOPE1/);
 });

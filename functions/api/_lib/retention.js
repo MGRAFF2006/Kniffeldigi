@@ -27,13 +27,16 @@ const DELETE_EXPIRED_SESSIONS = `
      LIMIT ${DELETE_BATCH_SIZE}
   )`;
 
+// Ältere Werte sind keine Millisekunden (0 oder Sekunden); vor November 2023 gab es die App nicht.
+const EARLIEST_UPDATED_AT = 1_700_000_000_000;
+
 // Nur ausdrücklich nicht beendete Status; unbekannte Status und Zeilen mit
-// fehlendem oder nicht ganzzahligem updated_at bleiben unangetastet.
+// fehlendem, nicht ganzzahligem oder unplausiblem updated_at bleiben unangetastet.
 const DELETE_ABANDONED_GAMES = `
   DELETE FROM games WHERE rowid IN (
     SELECT rowid FROM games
      WHERE status IN ('lobby', 'playing')
-       AND typeof(updated_at) = 'integer' AND updated_at < ?
+       AND typeof(updated_at) = 'integer' AND updated_at >= ${EARLIEST_UPDATED_AT} AND updated_at < ?
      LIMIT ${DELETE_BATCH_SIZE}
   )`;
 

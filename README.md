@@ -92,6 +92,8 @@ Ein Cron Trigger (`[triggers]` in `wrangler.toml`) räumt täglich um 03:17 UTC 
 
 Pro Lauf werden höchstens 5000 Zeilen je Tabelle gelöscht; ein Rest folgt am nächsten Tag. Die Anzahl gelöschter Zeilen steht im Worker-Log. Regeln und Schwellenwerte: `functions/api/_lib/retention.js`. Bei einer Bereitstellung als Cloudflare Pages laufen keine Cron Trigger.
 
+`scripts/restore-games.mjs` holt einzelne gelöschte Spiele aus einem `wrangler d1 export` zurück. Zum Abschalten `crons = []` deployen; ohne den Eintrag bliebe der Trigger bei Cloudflare bestehen.
+
 ## Schutz vor Passwort-Raten
 
 Die API zählt Anmelde- und Registrierungsversuche in der D1-Tabelle `auth_attempts` (gleitendes Zeitfenster, alte Einträge werden automatisch gelöscht). Ist ein Limit erreicht, antwortet sie mit `429` und `Retry-After`:
@@ -128,6 +130,7 @@ Die IP kommt aus dem Header `CF-Connecting-IP`. Die Cloudflare-Edge setzt ihn be
 | `src/worker.js` | Worker-Einstiegspunkt, API-Routing und Cron-Handler |
 | `functions/api/_lib/throttle.js` | Versuchslimits für Login, Passwortänderung und Registrierung |
 | `scripts/check-deploy-branch.mjs` | Verhindert Deployments von anderen Branches als `main` |
+| `scripts/restore-games.mjs` | Stellt einzelne Spiele aus einem Datenbank-Export wieder her |
 | `schema.sql` | D1-Schema |
 | `tests/` | Regeltests, API-Test, Browser-Test und Screenshot-Skript |
 
