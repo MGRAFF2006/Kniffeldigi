@@ -70,3 +70,7 @@ npm run check:deploy # Bündel prüfen, ohne zu veröffentlichen
 ```
 
 JavaScript ohne Framework und Build, dazu ein Cloudflare Worker und eine D1-Datenbank. [Entwicklung und Betrieb](docs/entwicklung.md) beschreibt den Aufbau, alle Tests und die Veröffentlichung mit einem eigenen Cloudflare-Konto. Jeder Push auf `main` geht live.
+
+## Lizenz
+
+[MIT-Lizenz](LICENSE). Der mitgelieferte QR-Code-Generator von Kazuhiko Arase steht ebenfalls [unter MIT](public/js/vendor/qrcode.LICENSE.txt).
