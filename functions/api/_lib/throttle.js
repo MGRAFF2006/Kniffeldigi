@@ -18,12 +18,15 @@ const MINUTE = 60 * 1000;
 // - loginUser: pro Benutzername über alle IPs, deutlich höher. Bremst verteiltes
 //   Raten; ein Angreifer mit vielen IPs kann den Namen damit weiterhin sperren.
 // - loginIp: pro IP über alle Namen (Passwort-Spraying).
+//
+// Die Grenzen pro IP lassen Platz für viele Leute an einem Anschluss (Vereinsabend,
+// Mobilfunknetz). Auch richtige Logins zählen kurz mit, bis das Passwort geprüft ist. Spielen selbst braucht kein Konto und ist nie begrenzt.
 export const LIMITS = {
   loginUserIp: { max: 10, windowMs: 15 * MINUTE },
   loginUser: { max: 100, windowMs: 15 * MINUTE },
-  loginIp: { max: 50, windowMs: 15 * MINUTE },
+  loginIp: { max: 100, windowMs: 15 * MINUTE },
   passwordUser: { max: 10, windowMs: 15 * MINUTE },
-  registerIp: { max: 20, windowMs: 60 * MINUTE },
+  registerIp: { max: 60, windowMs: 60 * MINUTE },
 };
 
 const LONGEST_WINDOW_MS = Math.max(...Object.values(LIMITS).map((l) => l.windowMs));

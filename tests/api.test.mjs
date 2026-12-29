@@ -116,7 +116,7 @@ assertThrottled(await authCall('/auth/login', { username: `ghost_${stamp}`, pass
 
 // Ein erfolgreicher Login leert genau den Zähler für Name + IP: danach sind
 // wieder volle 10 Fehlversuche möglich (nicht nur einer). Der IP-Zähler behält
-// alle Fehlversuche: 9 + 10 + 31 = 50, danach ist die IP gesperrt.
+// alle Fehlversuche: 9 + 10 + 81 = 100, danach ist die IP gesperrt.
 const typo = `typo_${stamp}`;
 res = await authCall('/auth/register', { username: typo, password: 'richtig123' }, { clientIp: ip(4) });
 assert.equal(res.status, 201);
@@ -131,14 +131,14 @@ for (let i = 1; i <= 10; i++) {
   assert.equal(res.status, 401, `Fehlversuch ${i} nach erfolgreichem Login wieder erlaubt`);
 }
 assertThrottled(await authCall('/auth/login', { username: typo, password: 'richtig123' }, { clientIp: ip(4) }), 'Nach 10 neuen Fehlversuchen wieder gesperrt');
-for (let i = 1; i <= 31; i++) {
+for (let i = 1; i <= 81; i++) {
   res = await authCall('/auth/login', { username: `typo_spray_${stamp}_${i}`, password: 'egal1234' }, { clientIp: ip(4) });
   assert.equal(res.status, 401, `IP-Fehlversuch ${19 + i} noch normal abgelehnt`);
 }
 assertThrottled(await authCall('/auth/login', { username: `tester_${stamp}`, password: 'geheim123' }, { clientIp: ip(4) }), 'IP-Zähler durch Erfolg nicht geleert');
 
-// Pro IP (IPv6: /64-Netz) sind 50 Fehlversuche über beliebige Namen erlaubt.
-for (let i = 1; i <= 50; i++) {
+// Pro IP (IPv6: /64-Netz) sind 100 Fehlversuche über beliebige Namen erlaubt.
+for (let i = 1; i <= 100; i++) {
   res = await authCall('/auth/login', { username: `spray_${stamp}_${i}`, password: 'egal1234' }, { clientIp: ip(5, i) });
   assert.equal(res.status, 401, `IP-Fehlversuch ${i} noch normal abgelehnt`);
 }
@@ -156,16 +156,35 @@ assertThrottled(
   'Passwortänderung nach 10 Fehlversuchen'
 );
 
-// Registrierung: 20 Versuche pro IP und Stunde, auch "Benutzername vergeben" zählt.
+// Registrierung: 60 Versuche pro IP und Stunde, auch "Benutzername vergeben" zählt.
 res = await authCall('/auth/register', { username: `reg_${stamp}`, password: 'geheim123' }, { clientIp: ip(7) });
 assert.equal(res.status, 201);
-for (let i = 2; i <= 20; i++) {
+for (let i = 2; i <= 60; i++) {
   res = await authCall('/auth/register', { username: `reg_${stamp}`, password: 'geheim123' }, { clientIp: ip(7) });
   assert.equal(res.status, 409, `Registrierungsversuch ${i} noch normal beantwortet`);
 }
-assertThrottled(await authCall('/auth/register', { username: `reg2_${stamp}`, password: 'geheim123' }, { clientIp: ip(7) }), 'Registrierung nach 20 Versuchen', 3600);
+assertThrottled(await authCall('/auth/register', { username: `reg2_${stamp}`, password: 'geheim123' }, { clientIp: ip(7) }), 'Registrierung nach 60 Versuchen', 3600);
 res = await authCall('/auth/register', { username: `reg2_${stamp}`, password: 'geheim123' }, { clientIp: ip(8) });
 assert.equal(res.status, 201, 'Registrierung von anderer IP möglich');
+
+// Vereinsabend: 30 Leute an einem Anschluss registrieren sich gleichzeitig, vertippen sich
+// alle einmal und melden sich dann an. Niemand wird ausgesperrt.
+const crowd = Array.from({ length: 30 }, (_, i) => `verein_${stamp}_${i}`);
+const crowdCall = (path, password) => Promise.all(crowd.map((username) =>
+  authCall(path, { username, password }, { clientIp: ip(9) }).then((r) => r.status)));
+assert.deepEqual(new Set(await crowdCall('/auth/register', 'geheim123')), new Set([201]), 'alle 30 registriert');
+assert.deepEqual(new Set(await crowdCall('/auth/login', 'vertippt')), new Set([401]), 'alle 30 vertippt');
+assert.deepEqual(new Set(await crowdCall('/auth/login', 'geheim123')), new Set([200]), 'alle 30 angemeldet');
+
+// Selbst an einem gesperrten Anschluss (ip(5), 100 Fehlversuche) lässt sich ohne Konto spielen,
+// und eine bestehende Anmeldung gilt weiter.
+assertThrottled(await authCall('/auth/login', { username: `tester_${stamp}`, password: 'geheim123' }, { clientIp: ip(5) }), 'Anschluss noch gesperrt');
+res = await authCall('/games', { mode: 'kniffel', name: 'Gastgeber' }, { clientIp: ip(5) });
+assert.equal(res.status, 201, 'Spiel anlegen trotz Login-Sperre');
+res = await authCall(`/games/${res.data.code}/join`, { name: 'Gast' }, { clientIp: ip(5) });
+assert.equal(res.status, 200, 'Beitritt trotz Login-Sperre');
+const me = await fetch(`${BASE}/api/auth/me`, { headers: { 'CF-Connecting-IP': ip(5), Authorization: `Bearer ${session}` } });
+assert.equal(me.status, 200, 'Bestehende Sitzung trotz Login-Sperre');
 
 // --- Digitales Spiel anlegen (eingeloggt) + zweiter Spieler (anonym) ---
 res = await call('POST', '/games', { body: { mode: 'yatzy', entry: 'digital' }, session });

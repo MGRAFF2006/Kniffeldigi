@@ -90,9 +90,11 @@ Die API zählt Anmelde- und Registrierungsversuche in der D1-Tabelle `auth_attem
 | :--- | :--- |
 | Login, Fehlversuche pro Benutzername und IP | 10 in 15 Minuten |
 | Login, Fehlversuche pro Benutzername über alle IPs | 100 in 15 Minuten |
-| Login, Fehlversuche pro IP über alle Benutzernamen | 50 in 15 Minuten |
+| Login, Fehlversuche pro IP über alle Benutzernamen | 100 in 15 Minuten |
 | Passwort ändern, falsches aktuelles Passwort pro Konto | 10 in 15 Minuten |
-| Registrierungsversuche pro IP | 20 pro Stunde |
+| Registrierungsversuche pro IP | 60 pro Stunde |
+
+Die Grenzen pro IP lassen Platz für viele Leute an einem Anschluss, etwa bei einem Vereinsabend. Spiele anlegen, beitreten und eintragen ist nie begrenzt, und wer schon angemeldet ist, bleibt es.
 
 IPv6-Adressen zählen pro /64-Netz, IPv4-gemappte IPv6-Adressen (`::ffff:1.2.3.4`) wie die IPv4-Adresse. Während einer Sperre gilt auch das richtige Passwort als gesperrt, damit die Sperre nichts verrät.
 
