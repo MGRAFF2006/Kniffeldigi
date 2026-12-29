@@ -555,11 +555,11 @@ export function publicState(state, requesterToken) {
 // --- Persistenz ---
 
 export async function loadGame(env, code) {
-  const row = await env.DB.prepare('SELECT code, mode, status, state, version FROM games WHERE code = ?')
+  const row = await env.DB.prepare('SELECT code, state, version, created_at FROM games WHERE code = ?')
     .bind(normalizeCode(code))
     .first();
   if (!row) return null;
-  return { code: row.code, version: row.version, state: JSON.parse(row.state) };
+  return { code: row.code, version: row.version, createdAt: row.created_at, state: JSON.parse(row.state) };
 }
 
 export async function createGame(env, mode, entry, options = {}) {
@@ -567,13 +567,14 @@ export async function createGame(env, mode, entry, options = {}) {
   // Bei Kollision des Codes einfach neu versuchen.
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = randomGameCode();
+    const createdAt = Date.now();
     try {
       await env.DB.prepare(
         'INSERT INTO games (code, mode, status, state, version, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)'
       )
-        .bind(code, mode, state.status, JSON.stringify(state), Date.now(), Date.now())
+        .bind(code, mode, state.status, JSON.stringify(state), createdAt, createdAt)
         .run();
-      return { code, version: 1, state };
+      return { code, version: 1, createdAt, state };
     } catch (err) {
       if (attempt === 4) throw err;
     }
@@ -582,29 +583,32 @@ export async function createGame(env, mode, entry, options = {}) {
 
 /**
  * Optimistisches Speichern; wirft bei Versionskonflikt (Status 409).
+ * `created_at` gehört dazu, weil ein Code nach der Datenbereinigung neu vergeben werden kann.
  * Mit syncResults ersetzt derselbe D1-Batch die protokollierten Ergebnisse des Spiels
  * durch die aktuelle Rangliste (leer, solange das Spiel nicht beendet ist).
  */
 export async function saveGame(env, game, { syncResults = false } = {}) {
+  const sameGame = 'code = ? AND version = ? AND created_at = ?';
+  const identity = [game.code, game.version, game.createdAt];
   const stmts = [];
   if (syncResults) {
     // Alle Schreibvorgänge prüfen die alte Version. Das Update steht zuletzt,
     // damit ein verlorener Versionskonflikt auch die Historie unangetastet lässt.
-    const currentVersion = 'EXISTS (SELECT 1 FROM games WHERE code = ? AND version = ?)';
+    const currentVersion = `EXISTS (SELECT 1 FROM games WHERE ${sameGame})`;
     stmts.push(env.DB.prepare(`DELETE FROM game_results WHERE game_code = ? AND ${currentVersion}`)
-      .bind(game.code, game.code, game.version));
+      .bind(game.code, ...identity));
     const results = game.state.status === 'finished' ? game.state.results || [] : [];
     for (const r of results) {
       stmts.push(env.DB.prepare(
         `INSERT INTO game_results (game_code, mode, user_id, player_name, score, placement, player_count, finished_at)
          SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${currentVersion}`
       ).bind(game.code, game.state.mode, r.userId, r.name, r.total, r.place,
-        game.state.players.length, game.state.finishedAt, game.code, game.version));
+        game.state.players.length, game.state.finishedAt, ...identity));
     }
   }
   stmts.push(env.DB.prepare(
-    'UPDATE games SET state = ?, status = ?, version = version + 1, updated_at = ? WHERE code = ? AND version = ?'
-  ).bind(JSON.stringify(game.state), game.state.status, Date.now(), game.code, game.version));
+    `UPDATE games SET state = ?, status = ?, version = version + 1, updated_at = ? WHERE ${sameGame}`
+  ).bind(JSON.stringify(game.state), game.state.status, Date.now(), ...identity));
   const results = await env.DB.batch(stmts);
   if (!results.at(-1).meta.changes) throw new GameError('Konflikt – bitte noch einmal versuchen.', 409);
   game.version++;

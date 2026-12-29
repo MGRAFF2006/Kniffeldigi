@@ -82,6 +82,18 @@ Für automatische Deployments das Repository über die Git-Integration im Cloudf
 
 Die Handler unter `functions/api/` bleiben mit Pages Functions kompatibel. Bei einer Bereitstellung als Cloudflare Pages muss das D1-Binding `DB` in den Projekteinstellungen gesetzt werden; das Ausgabeverzeichnis ist `public`.
 
+## Datenaufbewahrung
+
+Ein Cron Trigger (`[triggers]` in `wrangler.toml`) räumt täglich um 03:17 UTC die D1-Datenbank auf:
+
+- Sitzungen, deren Ablaufzeit (`expires_at`) vorbei ist, werden gelöscht.
+- Nicht beendete Spiele (Status `lobby` oder `playing`), die seit mehr als 90 Tagen nicht mehr verändert wurden, werden gelöscht. Ihr Spielcode kann danach neu vergeben werden.
+- Beendete Spiele, Konten (`users`) und der Spielverlauf (`game_results`) bleiben erhalten.
+
+Pro Lauf werden höchstens 5000 Zeilen je Tabelle gelöscht; ein Rest folgt am nächsten Tag. Die Anzahl gelöschter Zeilen steht im Worker-Log. Regeln und Schwellenwerte: `functions/api/_lib/retention.js`. Bei einer Bereitstellung als Cloudflare Pages laufen keine Cron Trigger.
+
+`scripts/restore-games.mjs` holt einzelne gelöschte Spiele aus einem `wrangler d1 export` zurück. Zum Abschalten `crons = []` deployen; ohne den Eintrag bliebe der Trigger bei Cloudflare bestehen.
+
 ## Schutz vor Passwort-Raten
 
 Die API zählt Anmelde- und Registrierungsversuche in der D1-Tabelle `auth_attempts` (gleitendes Zeitfenster, alte Einträge werden automatisch gelöscht). Ist ein Limit erreicht, antwortet sie mit `429` und `Retry-After`:
@@ -114,9 +126,11 @@ Die IP kommt aus dem Header `CF-Connecting-IP`. Die Cloudflare-Edge setzt ihn be
 | `functions/api/_lib/rules.js` | Re-Export der gemeinsamen Regeln für die API |
 | `functions/api/_lib/game.js` | Spielzustand, Züge und Persistenz |
 | `functions/api/_lib/schema.js` | D1-Schema und Bootstrap beim ersten Request |
+| `functions/api/_lib/retention.js` | Tägliche Bereinigung abgelaufener Sitzungen und aufgegebener Spiele |
+| `src/worker.js` | Worker-Einstiegspunkt, API-Routing und Cron-Handler |
 | `functions/api/_lib/throttle.js` | Versuchslimits für Login, Passwortänderung und Registrierung |
-| `src/worker.js` | Worker-Einstiegspunkt und API-Routing |
 | `scripts/check-deploy-branch.mjs` | Verhindert Deployments von anderen Branches als `main` |
+| `scripts/restore-games.mjs` | Stellt einzelne Spiele aus einem Datenbank-Export wieder her |
 | `schema.sql` | D1-Schema |
 | `tests/` | Regeltests, API-Test, Browser-Test und Screenshot-Skript |
 
