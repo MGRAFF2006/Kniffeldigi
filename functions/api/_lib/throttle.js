@@ -29,6 +29,11 @@ export const LIMITS = {
   registerIp: { max: 60, windowMs: 60 * MINUTE },
 };
 
+// Solange ein Passwort geprüft wird, steht der Versuch unter „~<bucket>“. Er belegt dort einen
+// Platz, überlebt einen gleichzeitigen Erfolg und verfällt von selbst, falls die Prüfung abbricht.
+const PENDING = '~';
+const PENDING_MS = 30 * 1000;
+
 const LONGEST_WINDOW_MS = Math.max(...Object.values(LIMITS).map((l) => l.windowMs));
 
 export const TOO_MANY_MESSAGE = 'Zu viele Versuche. Bitte später erneut versuchen.';
@@ -102,28 +107,30 @@ export function rule(name, key) {
 
 /**
  * Trägt einen Versuch in alle Buckets ein, sofern keiner davon sein Limit
- * erreicht hat. Liefert { attempts: [{ id, bucket }] } bei Erfolg oder { retryAfter } (Sekunden),
- * wenn mindestens ein Bucket gesperrt ist.
+ * erreicht hat. Liefert { ids } bei Erfolg oder { retryAfter } (Sekunden),
+ * wenn mindestens ein Bucket gesperrt ist. Mit `pending` ist der Versuch nur vorgemerkt.
  */
-export async function reserveAttempt(env, rules, now = Date.now()) {
+export async function reserveAttempt(env, rules, { pending = false } = {}) {
+  const now = Date.now();
   const conditions = rules
-    .map(() => '(SELECT COUNT(*) FROM auth_attempts WHERE bucket = ? AND created_at > ?) < ?')
+    .map(() => `(SELECT COUNT(*) FROM auth_attempts
+      WHERE (bucket = ? AND created_at > ?) OR (bucket = ? AND created_at > ?)) < ?`)
     .join(' AND ');
   const insert = env.DB.prepare(
     `INSERT INTO auth_attempts (bucket, created_at)
      SELECT column1, ? FROM (VALUES ${rules.map(() => '(?)').join(', ')})
      WHERE ${conditions}
-     RETURNING id, bucket`
+     RETURNING id`
   ).bind(
     now,
-    ...rules.map((r) => r.bucket),
-    ...rules.flatMap((r) => [r.bucket, now - r.windowMs, r.max])
+    ...rules.map((r) => (pending ? PENDING : '') + r.bucket),
+    ...rules.flatMap((r) => [r.bucket, now - r.windowMs, PENDING + r.bucket, now - PENDING_MS, r.max])
   );
   // Alte Einträge nebenbei aufräumen, damit die Tabelle klein bleibt.
   const prune = env.DB.prepare('DELETE FROM auth_attempts WHERE created_at <= ?').bind(now - LONGEST_WINDOW_MS);
   const [, inserted] = await env.DB.batch([prune, insert]);
   if (inserted.results.length === rules.length) {
-    return { attempts: inserted.results };
+    return { ids: inserted.results.map((row) => row.id) };
   }
   return { retryAfter: await retryAfterSeconds(env, rules) };
 }
@@ -153,17 +160,17 @@ async function retryAfterSeconds(env, rules) {
  * Ein Erfolg leert zusätzlich den Bucket `clearOnSuccess`.
  */
 export async function limitFailures(env, rules, clearOnSuccess, verify) {
-  const now = Date.now();
-  const { attempts, retryAfter } = await reserveAttempt(env, rules, now);
+  const { ids, retryAfter } = await reserveAttempt(env, rules, { pending: true });
   if (retryAfter) return { retryAfter };
 
-  const release = () => env.DB.prepare(`DELETE FROM auth_attempts WHERE id IN (${attempts.map(() => '?').join(', ')})`)
-    .bind(...attempts.map((a) => a.id));
+  const own = `id IN (${ids.map(() => '?').join(', ')})`;
+  const release = () => env.DB.prepare(`DELETE FROM auth_attempts WHERE ${own}`).bind(...ids);
   let result;
   try {
     result = await verify();
   } catch (err) {
     // Ohne Prüfung kein Fehlversuch: Ein Datenbankfehler darf niemanden aussperren.
+    // Scheitert auch das Löschen, verfällt die Vormerkung nach PENDING_MS.
     await release().run().catch(() => {});
     throw err;
   }
@@ -173,10 +180,9 @@ export async function limitFailures(env, rules, clearOnSuccess, verify) {
       env.DB.prepare('DELETE FROM auth_attempts WHERE bucket = ?').bind(clearOnSuccess.bucket),
     ]);
   } else {
-    // Ein gleichzeitiger Erfolg kann den Eintrag schon gelöscht haben. IDs werden nie neu vergeben.
-    await env.DB.prepare(
-      `INSERT OR IGNORE INTO auth_attempts (id, bucket, created_at) VALUES ${attempts.map(() => '(?, ?, ?)').join(', ')}`
-    ).bind(...attempts.flatMap((a) => [a.id, a.bucket, now])).run();
+    // Jetzt zählt der Versuch für das ganze Zeitfenster.
+    await env.DB.prepare(`UPDATE auth_attempts SET bucket = substr(bucket, ${PENDING.length + 1}) WHERE ${own}`)
+      .bind(...ids).run();
   }
   return { result };
 }

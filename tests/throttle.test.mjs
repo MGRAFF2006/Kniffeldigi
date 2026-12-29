@@ -16,10 +16,11 @@ async function setup() {
   db.exec(SCHEMA);
   db.prepare('INSERT INTO users VALUES (1, ?, ?, ?, ?, 0)').run('ada', 'Ada', await hashPassword('richtig123', 'salz'), 'salz');
   db.prepare('INSERT INTO sessions VALUES (?, 1, 0, ?)').run('sitzung', Date.now() + 1e6);
-  const hooks = { beforeLookup: async () => {} };
+  const hooks = { beforeLookup: async () => {}, failDeletes: false };
   const statement = (sql, args = []) => {
     const all = async () => {
       if (/SELECT.*pass_hash/s.test(sql)) await hooks.beforeLookup();
+      if (hooks.failDeletes && sql.startsWith('DELETE FROM auth_attempts WHERE id')) throw new Error('D1 noch weg');
       return { results: db.prepare(sql).all(...args) };
     };
     return { bind: (...values) => statement(sql, values), all, run: all, first: async () => (await all()).results[0] ?? null };
@@ -37,7 +38,7 @@ async function setup() {
     password: (oldPassword) => post(changePassword, { oldPassword, newPassword: 'richtig123' }),
   };
   const count = (bucket) => db.prepare('SELECT COUNT(*) AS n FROM auth_attempts WHERE bucket LIKE ?').get(`${bucket}:%`).n;
-  return { hooks, actions, count };
+  return { db, hooks, actions, count };
 }
 
 for (const [action, bucket] of [['login', 'loginUserIp'], ['password', 'passwordUser']]) {
@@ -66,6 +67,37 @@ for (const [action, bucket] of [['login', 'loginUserIp'], ['password', 'password
     resume();
     assert.equal(await slow, 401);
     assert.equal(count(bucket), 1);
+  });
+
+  test(`${action}: eine laufende Prüfung belegt auch nach einem Erfolg einen Platz`, async () => {
+    const { hooks, actions, count } = await setup();
+    const { max } = LIMITS[bucket];
+    let resume;
+    const reached = new Promise((onReached) => {
+      hooks.beforeLookup = () => { onReached(); return new Promise((resolve) => { resume = resolve; }); };
+    });
+    const slow = actions[action]('falsch');
+    await reached;
+    hooks.beforeLookup = async () => {};
+    assert.equal(await actions[action]('richtig123'), 200);
+    for (let i = 1; i < max; i++) assert.equal(await actions[action]('falsch'), 401);
+    assert.equal(await actions[action]('falsch'), 429);
+    resume();
+    assert.equal(await slow, 401);
+    assert.equal(count(bucket), max);
+  });
+
+  test(`${action}: scheitert auch die Rückgabe, verfällt der Versuch von selbst`, async () => {
+    const { db, hooks, actions } = await setup();
+    for (let i = 1; i < LIMITS[bucket].max; i++) assert.equal(await actions[action]('falsch'), 401);
+    hooks.beforeLookup = async () => { throw new Error('D1 kurz weg'); };
+    hooks.failDeletes = true;
+    await assert.rejects(actions[action]('richtig123'), /D1 kurz weg/);
+    hooks.beforeLookup = async () => {};
+    hooks.failDeletes = false;
+    assert.equal(await actions[action]('richtig123'), 429, 'kurz noch vorgemerkt');
+    db.exec('UPDATE auth_attempts SET created_at = created_at - 31000');
+    assert.equal(await actions[action]('richtig123'), 200);
   });
 }
 
