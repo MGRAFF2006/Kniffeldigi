@@ -12,6 +12,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import jsQR from 'jsqr';
 import { chromium } from 'playwright';
 
 // Polling läuft alle 1,5 s; ein Update beim anderen Spieler braucht also höchstens
@@ -299,6 +300,144 @@ test('analoger Kniffel-Abend: zwei Spieler, Korrektur, Zuschauer, Spielwechsel',
   assert.deepEqual(browserErrors, [], `Browserfehler:\n${browserErrors.join('\n')}`);
 });
 
+test('QR-Einladung und installierte App: scannen, beitreten, zurück ins Spiel', { timeout: 90_000 }, async () => {
+  const errorsBefore = browserErrors.length;
+  const host = await newPlayer('QR-Gastgeber', PHONE);
+  const code = await createGame(host, 'Gastgeber');
+  await host.click('#btn-qr');
+  await host.waitForSelector('#qr-dialog[open] svg');
+
+  // Den angezeigten Code so lesen, wie eine Kamera ihn sieht: aus den Pixeln des Bildschirms.
+  const screenshot = (await host.locator('.qr-image').screenshot()).toString('base64');
+  const image = await host.evaluate(async (png) => {
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${png}`)).blob());
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const context = canvas.getContext('2d');
+    context.drawImage(bitmap, 0, 0);
+    return { data: [...context.getImageData(0, 0, bitmap.width, bitmap.height).data], width: bitmap.width, height: bitmap.height };
+  }, screenshot);
+  const scanned = jsQR(Uint8ClampedArray.from(image.data), image.width, image.height)?.data;
+  assert.equal(scanned, `${base}/#/game/${code}`);
+
+  // Der Beitritt des Gasts aktualisiert den Block dahinter; der Dialog bleibt offen für den Nächsten.
+  const guest = await newPlayer('QR-Gast', PHONE);
+  await guest.goto(scanned);
+  await guest.fill('#join-name', 'Cem');
+  await guest.click('#btn-join');
+  await guest.waitForSelector('td.val.pick.manual');
+  await expectSheet(host, 'Gastgeber sieht den Gast', { 'Cem/Endsumme': '0' });
+  assert.ok(await host.locator('#qr-dialog').isVisible());
+  await host.keyboard.press('Escape');
+  await host.waitForSelector('#qr-dialog', { state: 'detached' });
+  await host.waitForFunction(() => document.activeElement?.id === 'btn-qr');
+  await host.click('#btn-qr');
+  await host.waitForSelector('#qr-dialog[open]');
+  await host.goBack();
+  await host.waitForSelector('#qr-dialog', { state: 'detached' });
+
+  // Langsames Netz: Der Dialog steht sofort da. Schließt man ihn, unterbricht der verspätete Code keine Eingabe.
+  const slow = await newPlayer('QR-Langsam', PHONE);
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await slow.route('**/vendor/qrcode.js', async (route) => { await held; await route.continue(); });
+  await createGame(slow, 'Dora');
+  await slow.click('#btn-qr');
+  await slow.getByText('QR-Code wird geladen').waitFor();
+  await slow.click('#qr-dialog button');
+  await slow.click('td.val.pick.manual[data-cat="chance"]');
+  const loaded = slow.waitForResponse('**/vendor/qrcode.js');
+  release();
+  await (await loaded).finished();
+  await slow.locator('#entry-value').pressSequentially('19');
+  assert.equal(await slow.locator('#qr-dialog').count(), 0);
+  assert.equal(await slow.inputValue('#entry-value'), '19');
+
+  // Ein offenes Startblatt zeigt das Spiel, das zuletzt in einem anderen Tab geöffnet wurde.
+  const otherTab = await slow.context().newPage();
+  await otherTab.goto(`${base}/#/`);
+  await otherTab.waitForSelector('#resume a');
+  const newest = await createGame(slow, 'Dora');
+  await otherTab.click(`text=Zurück zum Spiel ${newest}`);
+  await otherTab.waitForSelector('td.val.pick.manual');
+
+  // Ist der Platz weg, verschwindet auch der Link dorthin.
+  await slow.goto(`${base}/#/`);
+  await slow.waitForSelector('#resume a');
+  await slow.evaluate(async (code) => {
+    const headers = { 'Content-Type': 'application/json', 'X-Player-Token': localStorage.getItem(`wb_player_${code}`) };
+    await fetch(`/api/games/${code}/action`, { method: 'POST', headers, body: '{"type":"leave"}' });
+  }, newest);
+  await slow.waitForSelector('#resume a', { state: 'detached' });
+
+  // Neustart der App nachgestellt: Ihre Startadresse führt zurück auf den eigenen Bogen.
+  const manifest = await (await fetch(`${base}/manifest.webmanifest`)).json();
+  assert.equal(manifest.start_url, '/');
+  assert.ok(manifest.icons.some((icon) => icon.purpose === 'maskable' && icon.sizes === '512x512'));
+  await guest.goto('about:blank');
+  await guest.goto(new URL(manifest.start_url, base).href);
+  await guest.click(`text=Zurück zum Spiel ${code}`);
+  await guest.waitForSelector('td.val.pick.manual');
+  assert.equal(codeFromUrl(guest), code);
+
+  // Chromium selbst prüft Manifest und Icons.
+  const cdp = await guest.context().newCDPSession(guest);
+  const { installabilityErrors } = await cdp.send('Page.getInstallabilityErrors');
+  const { errors, data } = await cdp.send('Page.getAppManifest');
+  assert.deepEqual(errors, []);
+  assert.equal(JSON.parse(data).display, 'standalone');
+  // Playwright-Kontexte sind wie Inkognito-Fenster; das ist der einzige erlaubte Hinderungsgrund.
+  assert.deepEqual(installabilityErrors.map((e) => e.errorId).filter((id) => id !== 'in-incognito'), []);
+  assert.deepEqual(browserErrors.slice(errorsBefore), []);
+});
+
+test('Punkteblock: Runden mit Minuspunkten, niedrigste Summe gewinnt, Ende und Korrektur', { timeout: 60_000 }, async () => {
+  const errorsBefore = browserErrors.length;
+  const host = await newPlayer('Punkte-Host', PHONE);
+  const points = async (page, round, value) => {
+    await page.click(`td.val.pick.manual[data-cat="${round}"], td.val.own-edit[data-cat="${round}"]`);
+    await page.fill('#entry-value', String(value));
+    await page.click('#entry-submit');
+    await page.waitForSelector(`td.val.own-edit[data-cat="${round}"][data-current="${value}"]`);
+  };
+  await host.goto(`${base}/#/`);
+  await host.click('.mode-card[data-mode="punkte"]');
+  assert.equal(await host.locator('#style-cards').isVisible(), false, 'keine Würfel-Auswahl');
+  await host.fill('#create-game-name', '<i>Rommé</i>');
+  await host.check('#create-low-wins');
+  await host.fill('#create-name', 'Ada');
+  await host.click('#btn-create');
+  await host.waitForSelector('td.val.pick.manual');
+  const code = codeFromUrl(host);
+  assert.match(await host.textContent('.game-top h1'), /^<i>Rommé<\/i>/, 'der Name wird als Text angezeigt');
+
+  const guest = await newPlayer('Punkte-Gast', PHONE);
+  await joinGame(guest, code, 'Bo');
+  // Ein leeres Feld ist kein Eintrag von 0 Punkten.
+  await guest.click('td.val.pick.manual[data-cat="r1"]');
+  await guest.click('#entry-submit');
+  await guest.getByText('Bitte eine ganze Zahl').waitFor();
+  await guest.click('#entry-cancel');
+  await points(guest, 'r1', 0);
+  await points(host, 'r1', -2);
+  await points(host, 'r2', 12);
+  await expectSheet(guest, 'Gast sieht beide Runden', {
+    'Ada/Runde 1': -2, 'Ada/Runde 2': 12, 'Ada/Gesamt': 10, 'Bo/Runde 1': 0, 'Bo/Runde 2': '', 'Bo/Runde 3': '',
+  });
+  assert.equal(await guest.locator('#btn-finish').count(), 0, 'nur der Host beendet');
+
+  let question = '';
+  host.on('dialog', (dialog) => { question = dialog.message(); dialog.accept(); });
+  await host.click('#btn-finish');
+  await host.getByText('Bo gewinnt!').waitFor();
+  assert.match(question, /Es fehlen noch Einträge bei: Bo\./);
+  assert.equal(await host.locator('td.val.pick').count(), 0, 'beendet: keine leeren Eingabefelder');
+
+  // Eine Korrektur nach dem Ende dreht nur die Rangliste.
+  await points(host, 'r2', 1);
+  await guest.getByText('Ada gewinnt!').waitFor();
+  assert.deepEqual(browserErrors.slice(errorsBefore), []);
+});
+
 test('Einladung am Handy: beitreten, Code korrigieren, Zuschauer-Link', { timeout: 90_000 }, async () => {
   const host = await newPlayer('Gastgeber', PHONE);
   await host.context().grantPermissions(['clipboard-write', 'clipboard-read'], { origin: base });
@@ -548,4 +687,51 @@ test('Papierblock: Updates anderer Spieler lassen Tabellenposition und Eingabe s
   assert.equal(await scroll(), 120);
   await host.keyboard.type('or');
   assert.equal(await host.inputValue('#seat-name'), 'Doris');
+});
+
+test('Zwei Tabs: die zuletzt abgeschickte Anmeldung gilt', { timeout: 90_000 }, async () => {
+  const first = await newPlayer('Tab 1');
+  const register = async (username) => {
+    await first.goto(`${base}/#/register`);
+    await first.fill('#rg-user', username);
+    await first.fill('#rg-display', username);
+    await first.fill('#rg-pass', 'passwort123');
+    await first.click('#rg-submit');
+    await first.click('#nav-logout');
+    await first.waitForSelector('#topnav a.accent');
+  };
+  await register('anna');
+  await register('bernd');
+  const second = await first.context().newPage();
+  for (const [page, username] of [[first, 'anna'], [second, 'bernd']]) {
+    await page.goto(`${base}/#/login`);
+    await page.fill('#lg-user', username);
+    await page.fill('#lg-pass', 'passwort123');
+  }
+
+  // Die Antwort für Tab 1 kommt erst an, nachdem sich Tab 2 später angemeldet hat.
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  let annaToken;
+  await first.route('**/api/auth/login', async (route) => {
+    const response = await route.fetch();
+    annaToken = (await response.json()).token;
+    await held;
+    await route.fulfill({ response });
+  });
+  const requested = first.waitForRequest('**/api/auth/login');
+  await first.click('#login-form button[type=submit]');
+  await requested;
+  await second.click('#login-form button[type=submit]');
+  await second.getByText('Hallo, bernd!').waitFor();
+  const ended = first.waitForResponse('**/api/auth/logout');
+  release();
+  await first.getByText('Du bist inzwischen als bernd angemeldet.').waitFor();
+  await ended;
+  for (const page of [first, second]) assert.equal(await page.locator('.userchip').innerText(), 'bernd');
+
+  // Annas ungenutzte Sitzung ist beendet, Bernds gilt noch.
+  const me = (token) => first.evaluate(async (token) => (await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } })).status, token);
+  assert.equal(await me(annaToken), 401);
+  assert.equal(await me(await first.evaluate(() => localStorage.getItem('wb_session'))), 200);
 });

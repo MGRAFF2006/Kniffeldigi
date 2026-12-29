@@ -17,6 +17,16 @@ eq(s('kniffel', 'ones', [1, 1, 3, 4, 1]), 3, 'Kniffel Einser');
 eq(s('yatzy', 'sixes', [6, 6, 6, 2, 1]), 18, 'Yatzy Sechser');
 eq(s('kniffel', 'fives', [1, 2, 3, 4, 6]), 0, 'Kniffel Fünfer leer');
 
+// --- Punkteblock ---
+eq(rules.validManualScore('punkte', 'r1', -12), true, 'Punkteblock erlaubt Minuspunkte');
+eq(rules.validManualScore('punkte', 'r1', 10000), false, 'Punkteblock begrenzt eine Runde');
+eq(rules.validManualScore('punkte', 'r1', 1.5), false, 'Punkteblock nur ganze Zahlen');
+eq(rules.validManualScore('kniffel', 'chance', -5), false, 'Kniffel ohne Minuspunkte');
+eq(rules.validManualScore('yatzy', 'ones', -1), false, 'Yatzy ohne Minuspunkte');
+eq(rules.totals('punkte', { ...rules.emptyScores('punkte'), r1: -2, r2: 15 }).grandTotal, 13, 'Punkteblock Summe');
+eq(rules.lastRound([{ scores: { r1: 1, r2: null } }, { scores: { r1: null, r2: 0 } }]), 2, 'letzte Runde zählt 0 mit');
+eq(rules.lastRound([{ scores: rules.emptyScores('punkte') }]), 0, 'keine Runde gespielt');
+
 // --- Kniffel unterer Teil ---
 eq(s('kniffel', 'threeKind', [3, 3, 3, 4, 5]), 18, 'Kniffel Dreierpasch = Summe aller');
 eq(s('kniffel', 'threeKind', [3, 3, 4, 4, 5]), 0, 'Kniffel Dreierpasch nicht erfüllt');

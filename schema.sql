@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS game_results (
 );
 
 CREATE INDEX IF NOT EXISTS idx_results_user ON game_results (user_id, finished_at DESC);
+CREATE INDEX IF NOT EXISTS idx_results_game ON game_results (game_code);
 CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions (expires_at);
 
 CREATE TABLE IF NOT EXISTS auth_attempts (
