@@ -12,8 +12,8 @@ Vanilla JavaScript im Browser, ein **Cloudflare Worker** für die API und **D1**
 
 ## Eine Runde spielen
 
-1. Spiel erstellen und **Kniffel** oder **Yatzy** auswählen.
-2. Den fünfstelligen Spielcode oder den Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
+1. Spiel erstellen und **Kniffel**, **Yatzy** oder den **Punkteblock** auswählen.
+2. Den QR-Code zeigen oder den fünfstelligen Spielcode oder Einladungslink (`/#/game/CODE`) teilen. Auf einem neuen Gerät ist der Code schon eingetragen: Namen eingeben und **Mitspielen** antippen.
 3. Mit echten Würfeln spielen und die Punkte auf dem eigenen Bogen eintragen.
 
 Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
@@ -22,9 +22,11 @@ Ein Zuschauer-Link (`/#/watch/CODE`) zeigt den Spielstand ohne Anmeldung.
 
 - **Gemeinsam spielen:** Jeder führt seinen eigenen Bogen; ausgefüllte Felder und Spielstände werden laufend aktualisiert.
 - **Richtig rechnen:** Serverseitige Wertungsprüfung, automatische Summen, Bonuspunkte und Abschluss, sobald alle Bögen voll sind.
+- **Punkteblock für andere Spiele:** Punkte je Runde für Karten- und Brettspiele, auch negativ, bis zu 40 Runden. Die höchste oder niedrigste Summe gewinnt; der Host beendet das Spiel.
 - **Einträge korrigieren:** Punkte ändern oder zurücknehmen, auch nach Spielende. Rangliste und protokollierte Ergebnisse werden neu berechnet.
 - **Digital würfeln:** Drei Würfe pro Zug, Würfel festhalten, Krypto-Zufall und Kniffel-Jokerregel.
 - **Konten und Historie:** Siege, Bestwerte und vergangene Ergebnisse für eingeloggte Spieler; Anzeigename, Passwort und Tintenfarbe sind einstellbar.
+- **Als App auf dem Startbildschirm:** Android installiert den Block über das Chrome-Menü, das iPhone über *Teilen → Zu Home-Bildschirm hinzufügen*. Das Startblatt führt zurück in die letzte Runde. Zum Spielen braucht auch die App eine Verbindung.
 - **Papier statt Dashboard:** Ein klassischer Wertungsblock mit handschriftlichen Namen und klar getrennten Spielerspalten.
 
 Live-Updates verwenden leichtgewichtiges Polling. Hat sich seit der letzten Version nichts geändert, antwortet die API mit `204`; WebSockets sind dafür nicht nötig.
@@ -90,17 +92,41 @@ Ein Cron Trigger (`[triggers]` in `wrangler.toml`) räumt täglich um 03:17 UTC 
 
 Pro Lauf werden höchstens 5000 Zeilen je Tabelle gelöscht; ein Rest folgt am nächsten Tag. Die Anzahl gelöschter Zeilen steht im Worker-Log. Regeln und Schwellenwerte: `functions/api/_lib/retention.js`. Bei einer Bereitstellung als Cloudflare Pages laufen keine Cron Trigger.
 
+## Schutz vor Passwort-Raten
+
+Die API zählt Anmelde- und Registrierungsversuche in der D1-Tabelle `auth_attempts` (gleitendes Zeitfenster, alte Einträge werden automatisch gelöscht). Ist ein Limit erreicht, antwortet sie mit `429` und `Retry-After`:
+
+| Aktion | Limit |
+| :--- | :--- |
+| Login, Fehlversuche pro Benutzername und IP | 10 in 15 Minuten |
+| Login, Fehlversuche pro Benutzername über alle IPs | 100 in 15 Minuten |
+| Login, Fehlversuche pro IP über alle Benutzernamen | 100 in 15 Minuten |
+| Passwort ändern, falsches aktuelles Passwort pro Konto | 10 in 15 Minuten |
+| Registrierungsversuche pro IP | 60 pro Stunde |
+
+Die Grenzen pro IP lassen Platz für viele Leute an einem Anschluss, etwa bei einem Vereinsabend. Spiele anlegen, beitreten und eintragen ist nie begrenzt, und wer schon angemeldet ist, bleibt es.
+
+IPv6-Adressen zählen pro /64-Netz, IPv4-gemappte IPv6-Adressen (`::ffff:1.2.3.4`) wie die IPv4-Adresse. Während einer Sperre gilt auch das richtige Passwort als gesperrt, damit die Sperre nichts verrät.
+
+Ein erfolgreicher Login leert nur den Zähler für diesen Benutzernamen von dieser IP. Der Zähler pro Benutzername über alle IPs und der Zähler pro IP behalten ihre Fehlversuche.
+
+Bleibendes Risiko: Wer von einer IP aus einen fremden Benutzernamen falsch eingibt, sperrt ihn nur für diese IP. Ein Angreifer mit vielen IPs kann einen Benutzernamen aber weiterhin für jeweils 15 Minuten sperren, solange er 100 Fehlversuche pro 15 Minuten aufrechterhält.
+
+Die IP kommt aus dem Header `CF-Connecting-IP`. Die Cloudflare-Edge setzt ihn bei jeder Anfrage an den Worker (auf `*.workers.dev` und eigenen Domains) und überschreibt dabei einen vom Client mitgeschickten Wert. Fehlt der Header oder ist er ungültig (nur außerhalb der Cloudflare-Edge möglich; `wrangler dev` setzt ohne Header `127.0.0.1`), entfallen die Limits pro IP; der strenge Login-Zähler gilt dann pro Benutzername allein, die Limits pro Konto gelten weiter. Die Werte stehen in `functions/api/_lib/throttle.js`.
+
 ## Im Code
 
 | Pfad | Aufgabe |
 | :--- | :--- |
 | `public/` | Statisches Frontend mit Hash-Routing |
 | `public/js/rules.js` | Gemeinsame Wertungs- und Validierungslogik für Client und Server |
+| `public/js/vendor/qrcode.js` | [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) 2.0.4 (MIT), unveränderte Kopie von `dist/qrcode.mjs` |
 | `functions/api/_lib/rules.js` | Re-Export der gemeinsamen Regeln für die API |
 | `functions/api/_lib/game.js` | Spielzustand, Züge und Persistenz |
 | `functions/api/_lib/schema.js` | D1-Schema und Bootstrap beim ersten Request |
 | `functions/api/_lib/retention.js` | Tägliche Bereinigung abgelaufener Sitzungen und aufgegebener Spiele |
 | `src/worker.js` | Worker-Einstiegspunkt, API-Routing und Cron-Handler |
+| `functions/api/_lib/throttle.js` | Versuchslimits für Login, Passwortänderung und Registrierung |
 | `scripts/check-deploy-branch.mjs` | Verhindert Deployments von anderen Branches als `main` |
 | `schema.sql` | D1-Schema |
 | `tests/` | Regeltests, API-Test, Browser-Test und Screenshot-Skript |

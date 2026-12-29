@@ -67,6 +67,7 @@ test('creates the schema itself when the cron runs before any API request', asyn
   assert.equal(summary.expiredSessionsDeleted, 0);
   assert.equal(summary.abandonedGamesDeleted, 0);
   assert.deepEqual(column(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"), [
+    'auth_attempts',
     'game_results',
     'games',
     'sessions',
