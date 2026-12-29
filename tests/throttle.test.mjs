@@ -1,9 +1,73 @@
-// Unit-Tests für die IP-Normalisierung der Versuchslimits.
+// Unit-Tests der Versuchslimits: IP-Normalisierung, Datenbankfehler und gleichzeitige Anfragen.
 // Ausführen: node --test tests/throttle.test.mjs
 
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { normalizeIp } from '../functions/api/_lib/throttle.js';
+import { DatabaseSync } from 'node:sqlite';
+import { SCHEMA } from '../functions/api/_lib/schema.js';
+import { LIMITS, normalizeIp } from '../functions/api/_lib/throttle.js';
+import { hashPassword } from '../functions/api/_lib/util.js';
+import { onRequestPost as login } from '../functions/api/auth/login.js';
+import { onRequestPost as changePassword } from '../functions/api/auth/password.js';
+
+// Echte Handler gegen SQLite. `beforeLookup` läuft vor der Abfrage des Passwort-Hashs.
+async function setup() {
+  const db = new DatabaseSync(':memory:');
+  db.exec(SCHEMA);
+  db.prepare('INSERT INTO users VALUES (1, ?, ?, ?, ?, 0)').run('ada', 'Ada', await hashPassword('richtig123', 'salz'), 'salz');
+  db.prepare('INSERT INTO sessions VALUES (?, 1, 0, ?)').run('sitzung', Date.now() + 1e6);
+  const hooks = { beforeLookup: async () => {} };
+  const statement = (sql, args = []) => {
+    const all = async () => {
+      if (/SELECT.*pass_hash/s.test(sql)) await hooks.beforeLookup();
+      return { results: db.prepare(sql).all(...args) };
+    };
+    return { bind: (...values) => statement(sql, values), all, run: all, first: async () => (await all()).results[0] ?? null };
+  };
+  const env = { DB: {
+    prepare: (sql) => statement(sql),
+    batch: async (stmts) => { const out = []; for (const s of stmts) out.push(await s.run()); return out; },
+  } };
+  const post = (handler, body) => handler({ env, request: new Request('https://example.invalid/', {
+    method: 'POST', body: JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.7', Authorization: 'Bearer sitzung' },
+  }) }).then((r) => r.status);
+  const actions = {
+    login: (password) => post(login, { username: 'ada', password }),
+    password: (oldPassword) => post(changePassword, { oldPassword, newPassword: 'richtig123' }),
+  };
+  const count = (bucket) => db.prepare('SELECT COUNT(*) AS n FROM auth_attempts WHERE bucket LIKE ?').get(`${bucket}:%`).n;
+  return { hooks, actions, count };
+}
+
+for (const [action, bucket] of [['login', 'loginUserIp'], ['password', 'passwordUser']]) {
+  test(`${action}: ein Datenbankfehler kostet keinen Versuch`, async () => {
+    const { hooks, actions, count } = await setup();
+    const { max } = LIMITS[bucket];
+    for (let i = 1; i < max; i++) assert.equal(await actions[action]('falsch'), 401);
+    hooks.beforeLookup = async () => { throw new Error('D1 kurz weg'); };
+    await assert.rejects(actions[action]('richtig123'), /D1 kurz weg/);
+    assert.equal(count(bucket), max - 1);
+    hooks.beforeLookup = async () => {};
+    assert.equal(await actions[action]('richtig123'), 200);
+    assert.equal(count(bucket), 0, 'Erfolg leert den Zähler');
+  });
+
+  test(`${action}: ein gleichzeitiger Erfolg löscht keinen laufenden Fehlversuch`, async () => {
+    const { hooks, actions, count } = await setup();
+    let resume;
+    const reached = new Promise((onReached) => {
+      hooks.beforeLookup = () => { onReached(); return new Promise((resolve) => { resume = resolve; }); };
+    });
+    const slow = actions[action]('falsch');
+    await reached;
+    hooks.beforeLookup = async () => {};
+    assert.equal(await actions[action]('richtig123'), 200);
+    resume();
+    assert.equal(await slow, 401);
+    assert.equal(count(bucket), 1);
+  });
+}
 
 test('IPv4 wird einheitlich geschrieben', () => {
   assert.equal(normalizeIp('203.0.113.7'), '203.0.113.7');

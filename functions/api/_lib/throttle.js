@@ -102,7 +102,7 @@ export function rule(name, key) {
 
 /**
  * Trägt einen Versuch in alle Buckets ein, sofern keiner davon sein Limit
- * erreicht hat. Liefert { ids } bei Erfolg oder { retryAfter } (Sekunden),
+ * erreicht hat. Liefert { attempts: [{ id, bucket }] } bei Erfolg oder { retryAfter } (Sekunden),
  * wenn mindestens ein Bucket gesperrt ist.
  */
 export async function reserveAttempt(env, rules, now = Date.now()) {
@@ -113,7 +113,7 @@ export async function reserveAttempt(env, rules, now = Date.now()) {
     `INSERT INTO auth_attempts (bucket, created_at)
      SELECT column1, ? FROM (VALUES ${rules.map(() => '(?)').join(', ')})
      WHERE ${conditions}
-     RETURNING id`
+     RETURNING id, bucket`
   ).bind(
     now,
     ...rules.map((r) => r.bucket),
@@ -123,7 +123,7 @@ export async function reserveAttempt(env, rules, now = Date.now()) {
   const prune = env.DB.prepare('DELETE FROM auth_attempts WHERE created_at <= ?').bind(now - LONGEST_WINDOW_MS);
   const [, inserted] = await env.DB.batch([prune, insert]);
   if (inserted.results.length === rules.length) {
-    return { ids: inserted.results.map((row) => row.id) };
+    return { attempts: inserted.results };
   }
   return { retryAfter: await retryAfterSeconds(env, rules) };
 }
@@ -147,16 +147,38 @@ async function retryAfterSeconds(env, rules) {
   return Math.max(1, Math.ceil(waitMs / 1000));
 }
 
-/** Nimmt Versuche zurück (eigene ids) und leert optional ganze Buckets. */
-export async function releaseAttempts(env, ids, clearBuckets = []) {
-  const stmts = [];
-  if (ids.length) {
-    stmts.push(env.DB.prepare(`DELETE FROM auth_attempts WHERE id IN (${ids.map(() => '?').join(', ')})`).bind(...ids));
+/**
+ * Prüft Zugangsdaten und zählt nur Fehlversuche. `verify` liefert bei Erfolg einen
+ * wahren Wert. Ergebnis: { retryAfter } bei Sperre, sonst { result }.
+ * Ein Erfolg leert zusätzlich den Bucket `clearOnSuccess`.
+ */
+export async function limitFailures(env, rules, clearOnSuccess, verify) {
+  const now = Date.now();
+  const { attempts, retryAfter } = await reserveAttempt(env, rules, now);
+  if (retryAfter) return { retryAfter };
+
+  const release = () => env.DB.prepare(`DELETE FROM auth_attempts WHERE id IN (${attempts.map(() => '?').join(', ')})`)
+    .bind(...attempts.map((a) => a.id));
+  let result;
+  try {
+    result = await verify();
+  } catch (err) {
+    // Ohne Prüfung kein Fehlversuch: Ein Datenbankfehler darf niemanden aussperren.
+    await release().run().catch(() => {});
+    throw err;
   }
-  for (const bucket of clearBuckets) {
-    stmts.push(env.DB.prepare('DELETE FROM auth_attempts WHERE bucket = ?').bind(bucket));
+  if (result) {
+    await env.DB.batch([
+      release(),
+      env.DB.prepare('DELETE FROM auth_attempts WHERE bucket = ?').bind(clearOnSuccess.bucket),
+    ]);
+  } else {
+    // Ein gleichzeitiger Erfolg kann den Eintrag schon gelöscht haben. IDs werden nie neu vergeben.
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO auth_attempts (id, bucket, created_at) VALUES ${attempts.map(() => '(?, ?, ?)').join(', ')}`
+    ).bind(...attempts.flatMap((a) => [a.id, a.bucket, now])).run();
   }
-  if (stmts.length) await env.DB.batch(stmts);
+  return { result };
 }
 
 export function tooManyAttempts(retryAfter) {
